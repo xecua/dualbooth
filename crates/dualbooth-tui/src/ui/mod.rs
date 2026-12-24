@@ -1,0 +1,361 @@
+//! 描画。画面ごとに [`Page`] を組み立て、共通の枠に描く。
+
+mod confirm;
+mod devices;
+mod error;
+mod input;
+mod page;
+mod result;
+
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
+
+use crate::app::{App, ScreenId};
+use crate::text::{TextId, text};
+use crate::theme::Theme;
+
+pub(crate) use page::{Page, Writer};
+
+/// 本文の左右の余白を除いた幅。左に 1 桁空ける。
+const MARGIN: u16 = 1;
+
+pub fn draw(app: &App, frame: &mut Frame) {
+    let area = frame.area();
+    if app.screen() == ScreenId::TooSmall || area.width < 2 || area.height == 0 {
+        let message = Line::raw(text(app.config.lang, TextId::TooSmall));
+        frame.render_widget(message, Rect { height: 1, ..area });
+        return;
+    }
+    let page = build(app, area.width);
+    let view = page.layout(area.height);
+    let mut y = area.y;
+    let mut put = |line: &Line<'static>| {
+        if y < area.bottom() {
+            let row = Rect {
+                x: area.x,
+                y,
+                width: area.width,
+                height: 1,
+            };
+            frame.render_widget(line, row);
+            y += 1;
+        }
+    };
+    let theme = Theme {
+        color: app.config.color,
+    };
+    let rows = page.rows(app.config.lang, theme, area.width, &view);
+    rows.iter().for_each(&mut put);
+    if let Some((x, y)) = page.cursor_position(&view)
+        && x < area.width
+        && y < area.height
+    {
+        frame.set_cursor_position(Position::new(area.x + x, area.y + y));
+    }
+}
+
+/// 今の画面と大きさで、下へ動かせる行数。
+pub(crate) fn max_scroll(app: &App) -> usize {
+    if app.screen() == ScreenId::TooSmall {
+        return usize::MAX;
+    }
+    build(app, app.size.0).layout(app.size.1).max_scroll
+}
+
+fn build(app: &App, width: u16) -> Page {
+    let columns = usize::from(width.saturating_sub(MARGIN * 2));
+    let theme = Theme {
+        color: app.config.color,
+    };
+    let writer = || Writer::new(app.config.lang, theme, columns);
+    match app.screen() {
+        ScreenId::Source | ScreenId::TooSmall => input::source(app, writer()),
+        ScreenId::Guide => input::guide(app, writer()),
+        ScreenId::Location => input::location(app, writer()),
+        ScreenId::Loading => input::loading(app, writer()),
+        ScreenId::Stale => input::stale(app, writer()),
+        ScreenId::Devices => devices::page(app, writer()),
+        ScreenId::Confirm => confirm::page(app, writer()),
+        ScreenId::Writing => result::writing(app, writer()),
+        ScreenId::Result => result::page(app, writer()),
+        ScreenId::Error => error::page(app, writer()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Config, Environment, Event, Method};
+    use crate::format::width;
+    use crate::text::{GuideItem, Lang, guide};
+    use crate::theme::ColorMode;
+    use dualbooth_core::elevate::Elevator;
+    use dualbooth_core::protocol::{
+        DeviceResult, HelperEvent, PowerResult, ReconnectResult, ServiceResult, ServicesResult,
+        VERSION,
+    };
+    use dualbooth_core::{
+        Adapter, BdAddr, BluezAdapter, BluezState, BtKeyboard, Device, DeviceKeys, DeviceKind,
+        LoadError, Loaded, Reason, Secret16, Side, StaleReason, Unwritable,
+    };
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyCode::{self, Char, Down, Enter, Esc, Right};
+
+    const ADAPTER: BdAddr = BdAddr::new([0x0a, 0x1b, 0x2c, 0, 0, 1]);
+
+    fn app(lang: Lang, size: (u16, u16)) -> App {
+        let config = Config {
+            lang,
+            color: ColorMode::Ansi16,
+            sandbox: true,
+        };
+        let env = Environment {
+            drives: vec![format!("/run/media/user/{}", "とても長い".repeat(20)).into()],
+            elevators: vec![Elevator::Pkexec, Elevator::Sudo],
+            systemd: true,
+            untrusted_helper: Some("/home/user/src/dualbooth/target/debug/helper".into()),
+        };
+        let mut app = App::new(config, env);
+        app.update(Event::Resize(size.0, size.1));
+        app
+    }
+
+    fn loaded() -> Loaded {
+        let device = |last: u8, name: Option<&str>, kind, problems| Device {
+            address: BdAddr::new([0xc0, 0xff, 0xee, 0, 0, last]),
+            name: name.map(str::to_owned),
+            kind,
+            keys: DeviceKeys {
+                link_key: Some(Secret16::new([0xab; 16])),
+                le: None,
+            },
+            problems,
+        };
+        let problem = |reason| Unwritable {
+            side: Side::Le,
+            reason,
+        };
+        let long = "全角の長い名前 and half width ".repeat(8);
+        Loaded {
+            adapters: vec![Adapter {
+                address: ADAPTER,
+                devices: vec![
+                    device(1, Some(&long), DeviceKind::Classic, vec![]),
+                    device(2, None, DeviceKind::Le, vec![]),
+                    device(
+                        3,
+                        Some("Dual"),
+                        DeviceKind::Dual,
+                        vec![
+                            problem(Reason::NotIdentityAddress),
+                            problem(Reason::MissingValue("LTK")),
+                        ],
+                    ),
+                ],
+            }],
+            stale: vec![
+                StaleReason::LogsMissing,
+                StaleReason::LogsIncomplete,
+                StaleReason::LogFormatUnsupported,
+                StaleReason::Hibernated,
+                StaleReason::HibernationUnknown,
+            ],
+            applied_log_entries: 0,
+        }
+    }
+
+    /// 画面の全行。どの行も幅に収まっていること（はみ出した分は黙って捨てられる）を確かめる。
+    fn check(app: &App, size: (u16, u16)) -> String {
+        let page = build(app, size.0);
+        let view = page.layout(size.1);
+        let theme = Theme {
+            color: app.config.color,
+        };
+        let rows = page.rows(app.config.lang, theme, size.0, &view);
+        assert_eq!(rows.len(), usize::from(size.1), "{:?}", app.screen());
+        for line in rows.iter().chain(&page.body) {
+            let line = line.to_string();
+            let limit = usize::from(size.0);
+            assert!(width(&line) <= limit, "{:?}: {line}", app.screen());
+        }
+        let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        terminal.draw(|frame| draw(app, frame)).unwrap();
+        let body: Vec<String> = page.body.iter().map(ToString::to_string).collect();
+        let text = body.join("\n");
+        assert!(!text.to_lowercase().contains("abab"), "鍵が出ている");
+        text
+    }
+
+    fn press(app: &mut App, codes: &[KeyCode]) {
+        for &code in codes {
+            app.update(Event::Key(code.into()));
+        }
+    }
+
+    #[test]
+    fn every_screen_fits_in_both_languages_and_sizes() {
+        for lang in [Lang::Ja, Lang::En] {
+            for size in [(80, 24), (120, 40)] {
+                walk(lang, size);
+            }
+        }
+    }
+
+    /// 主な画面をひと通り進みながら確かめる。
+    fn walk(lang: Lang, size: (u16, u16)) {
+        let mut app = app(lang, size);
+        check(&app, size);
+        press(&mut app, &[Char('?')]);
+        check(&app, size);
+        press(&mut app, &[Esc, Enter]);
+        check(&app, size);
+        press(&mut app, &[Down]);
+        app.update(Event::Paste("/長い/パス".repeat(20)));
+        check(&app, size);
+        press(&mut app, &[Enter]);
+        check(&app, size);
+        app.update(Event::Loaded(Ok(loaded())));
+        check(&app, size);
+        press(&mut app, &[Right, Enter]);
+        app.update(Event::Bluez(Some(BluezState::default())));
+        app.update(Event::Keyboards(vec![BtKeyboard {
+            name: "キーボード ".repeat(12),
+            address: Some(BdAddr::new([0xc0, 0xff, 0xee, 0, 0, 2])),
+        }]));
+        press(&mut app, &[Enter]);
+        check(&app, size);
+        press(&mut app, &[Char(' '), Down, Char(' '), Down, Char(' ')]);
+        check(&app, size);
+        press(&mut app, &[Enter]);
+        let shown = check(&app, size);
+        for id in [TextId::WillReplaceIfExists, TextId::AdapterMissing] {
+            assert!(shown.contains(text(lang, id)), "{id:?}");
+        }
+        press(&mut app, &[Right, Enter]);
+        press(&mut app, &[Enter]);
+        check(&app, size);
+        app.update(Event::HelperExited {
+            code: Some(126),
+            ready_seen: false,
+            done_seen: false,
+        });
+        check(&app, size);
+        press(&mut app, &[Enter]);
+
+        let ids: Vec<_> = app.selected();
+        let results = [
+            (DeviceResult::Replaced, Some(ServicesResult::DroppedKind)),
+            (DeviceResult::AlreadyExists, None),
+            (DeviceResult::Failed, None),
+        ];
+        let mut events = vec![HelperEvent::Ready { version: VERSION }];
+        for (id, (result, services)) in ids.iter().zip(results) {
+            events.push(HelperEvent::Device {
+                adapter: id.0,
+                address: id.1,
+                result,
+                backup: Some(format!(
+                    "/var/lib/dualbooth/backups/20261224T093000Z/{}/{}/info",
+                    id.0, id.1
+                )),
+                services,
+            });
+        }
+        events.push(HelperEvent::Service {
+            result: ServiceResult::StartFailed,
+            retry_scheduled: Some(true),
+        });
+        events.push(HelperEvent::Restore {
+            script: "/var/lib/dualbooth/backups/20261224T093000Z/restore.sh".into(),
+        });
+        events.push(HelperEvent::Power {
+            result: PowerResult::Timeout,
+        });
+        for result in [ReconnectResult::Trying, ReconnectResult::Failed] {
+            events.push(HelperEvent::Reconnect {
+                address: ids[0].1,
+                result,
+            });
+        }
+        events.push(HelperEvent::Done);
+        for event in events {
+            app.update(Event::Helper(event));
+            check(&app, size);
+        }
+        let shown = check(&app, size);
+        let restore = "pkexec sh /var/lib/dualbooth/backups/20261224T093000Z/restore.sh".to_owned();
+        assert!(shown.lines().any(|l| l == restore), "1 行で示す");
+        assert!(
+            shown
+                .lines()
+                .any(|l| l == "/var/lib/dualbooth/backups/20261224T093000Z")
+        );
+        press(&mut app, &[Esc]);
+        // 前回の結果への案内が増えても、キー案内が収まる。
+        check(&app, size);
+    }
+
+    #[test]
+    fn every_load_error_fits() {
+        let path = std::path::PathBuf::from("/x");
+        for error in [
+            LoadError::NotFound(path.clone()),
+            LoadError::PermissionDenied(path.clone()),
+            LoadError::Io(path.clone(), std::io::ErrorKind::TimedOut),
+            LoadError::NotAWindowsDrive(path),
+            LoadError::NotAHive,
+            LoadError::NotARegFile,
+            LoadError::Corrupt,
+            LoadError::TooLarge,
+            LoadError::NoControlSet,
+            LoadError::AmbiguousControlSet,
+            LoadError::NoBluetoothKeys,
+        ] {
+            for lang in [Lang::Ja, Lang::En] {
+                let mut app = app(lang, (80, 24));
+                press(&mut app, &[Enter, Enter]);
+                app.update(Event::Loaded(Err(error.clone())));
+                assert_eq!(app.screen(), ScreenId::Error);
+                assert!(!check(&app, (80, 24)).contains("TimedOut"));
+            }
+        }
+    }
+
+    #[test]
+    fn commands_stay_on_one_line() {
+        for (i, method) in Method::ALL.into_iter().enumerate() {
+            let mut app = app(Lang::Ja, (80, 24));
+            press(&mut app, &[Down].repeat(i));
+            press(&mut app, &[Char('?')]);
+            let shown = check(&app, (80, 24));
+            for item in guide(method) {
+                if let GuideItem::Command(command) = item {
+                    assert!(shown.lines().any(|l| l == *command), "{command}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_status_is_shown_per_adapter() {
+        let mut app = app(Lang::Ja, (80, 24));
+        press(&mut app, &[Enter, Enter]);
+        app.update(Event::Loaded(Ok(loaded())));
+        press(&mut app, &[Right, Enter]);
+        let missing = text(Lang::Ja, TextId::AdapterMissing);
+        assert!(!check(&app, (80, 24)).contains(missing), "まだ分からない");
+        app.update(Event::Bluez(Some(BluezState {
+            adapters: vec![BluezAdapter {
+                address: ADAPTER,
+                path: "/org/bluez/hci0".into(),
+                powered: true,
+            }],
+            devices: vec![],
+        })));
+        let shown = check(&app, (80, 24));
+        assert!(!shown.contains(missing));
+        assert!(shown.contains(text(Lang::Ja, TextId::StatusNotPaired)));
+    }
+}

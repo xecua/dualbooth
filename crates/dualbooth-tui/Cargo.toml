@@ -1,0 +1,19 @@
+[package]
+name = "dualbooth-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dualbooth-core.workspace = true
+ratatui.workspace = true
+signal-hook.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+dualbooth-testkit.workspace = true
+serde_json.workspace = true

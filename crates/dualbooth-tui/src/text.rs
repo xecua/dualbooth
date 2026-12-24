@@ -1,0 +1,359 @@
+//! 画面の文言。日本語と英語をここだけで定義する。
+//!
+//! `{}` を含む文言は、`format::fill` で値を入れてから使う。
+
+use crate::app::Method;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lang {
+    Ja,
+    En,
+}
+
+impl Lang {
+    /// `LC_ALL`、`LC_MESSAGES`、`LANG` の順に見て、最初に空でないもので決める。
+    pub fn from_locale(values: [Option<String>; 3]) -> Self {
+        let locale = values.into_iter().flatten().find(|v| !v.is_empty());
+        if locale.is_some_and(|l| l.starts_with("ja")) {
+            Self::Ja
+        } else {
+            Self::En
+        }
+    }
+}
+
+macro_rules! texts {
+    ($($id:ident: $ja:literal, $en:literal;)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum TextId { $($id),* }
+
+        impl TextId {
+            pub const ALL: &'static [TextId] = &[$(TextId::$id),*];
+        }
+
+        pub fn text(lang: Lang, id: TextId) -> &'static str {
+            match (id, lang) {
+                $((TextId::$id, Lang::Ja) => $ja,
+                  (TextId::$id, Lang::En) => $en,)*
+            }
+        }
+    };
+}
+
+texts! {
+    // 見出し
+    TitleSource: "接続情報の入手方法", "Where to read the pairing keys from";
+    TitleGuide: "取得手順", "How to get the keys";
+    TitleLocation: "場所の指定", "Choose the location";
+    TitleLoading: "読み込み中", "Reading";
+    TitleStale: "最新の内容でない可能性があります", "The keys may be out of date";
+    TitleDevices: "デバイスの選択", "Choose devices";
+    TitleConfirm: "書き込む内容の確認", "Check what will be written";
+    TitleWriting: "書き込み中", "Writing";
+    TitleResult: "結果", "Result";
+    TitleError: "続けられませんでした", "Could not continue";
+    TooSmall: "画面を広げてください（80x24 以上）", "Please enlarge the terminal (at least 80x24)";
+
+    // ボタン
+    Back: "戻る", "Back";
+    Continue: "このまま続ける", "Continue anyway";
+    WriteAndRestart: "書き込んで再起動", "Write and restart";
+    WriteOnly: "書き込みだけ行う", "Write only";
+    RestartNow: "今すぐ再起動", "Restart now";
+    Retry: "やり直す", "Try again";
+    ChooseElevator: "別の認証方法にする", "Use another method";
+
+    // キー案内
+    KeyMove: "移動", "Move";
+    KeyScroll: "スクロール", "Scroll";
+    KeyToggle: "選択", "Select";
+    KeyEnter: "決定", "OK";
+    KeyButtons: "ボタン", "Buttons";
+    KeyBack: "戻る", "Back";
+    KeyGuide: "取得手順", "How-to";
+    KeyResult: "前回の結果", "Last result";
+    KeyQuit: "終了", "Quit";
+    MoreBelow: "↓ 続きがあります", "↓ More below";
+    MoreAbove: "↑ 前があります", "↑ More above";
+
+    // 入手方法
+    SourceLead: "Windows でペアリングしたデバイスの接続情報を、どの方法で読み込みますか。", "How would you like to read the keys of the devices paired in Windows?";
+    MethodDrive: "C ドライブを直接読む（おすすめ）", "Read the C drive directly (recommended)";
+    MethodDriveHint: "Windows を完全にシャットダウンし、C ドライブを Linux でマウントして使います。", "Shut Windows down fully, then mount the C drive in Linux.";
+    MethodHive: "SYSTEM ハイブのファイルを使う", "Use a SYSTEM hive file";
+    MethodHiveHint: "Windows の標準のコマンドで書き出します。管理者の権限が必要です。", "Export it with a built-in Windows command. Needs administrator rights.";
+    MethodReg: ".reg ファイルを使う", "Use a .reg file";
+    MethodRegHint: "レジストリから書き出します。管理者の権限と PsExec が必要です。", "Export it from the registry. Needs administrator rights and PsExec.";
+    SourceGuideHint: "? を押すと、選んでいる方法の取得手順を読めます。", "Press ? to read how to use the highlighted method.";
+
+    // 取得手順: C ドライブ
+    GuideDrivePermission: "必要な権限: Windows の管理者の権限は不要です。Linux でのマウントには管理者の権限が必要なことがあります。", "Rights needed: none in Windows. Mounting the drive in Linux may need administrator rights.";
+    GuideDriveShutdown: "Windows のコマンド プロンプトで次のコマンドを実行し、完全にシャットダウンします。", "In a Windows Command Prompt, run this command to shut down fully.";
+    GuideDriveMount: "Linux を起動し、C ドライブを読み取り専用でマウントします。BitLocker を使っている場合は、解除してからマウントしてください。", "Start Linux and mount the C drive read-only. If it uses BitLocker, unlock it first.";
+    GuideDriveSelect: "このアプリの次の画面で、マウントした場所を選びます。", "On the next screen of this app, choose where it is mounted.";
+    GuideDriveNote: "スタート メニューの「シャットダウン」では、高速スタートアップのために最新の内容が保存されないことがあります。", "\"Shut down\" in the Start menu may leave the latest changes unsaved because of Fast Startup.";
+
+    // 取得手順: SYSTEM ハイブ
+    GuideHivePermission: "必要な権限: Windows の管理者の権限が必要です。", "Rights needed: administrator in Windows.";
+    GuideHiveOpen: "Windows でコマンド プロンプトを「管理者として実行」で開きます。", "In Windows, open Command Prompt with \"Run as administrator\".";
+    GuideHiveSave: "次のコマンドを実行します。SYSTEM.hiv というファイルができます。", "Run this command. It creates a file named SYSTEM.hiv.";
+    GuideHiveSelect: "このアプリの次の画面で、できたファイルの場所を入力します。C ドライブをマウントしていれば、その中の次の場所にあります。USB メモリーなどに写したファイルも使えます。", "On the next screen of this app, enter the location of the file. On a mounted C drive it is at the path below. A copy on a USB drive also works.";
+
+    // 取得手順: .reg
+    GuideRegPermission: "必要な権限: Windows の管理者の権限と、Microsoft の PsExec が必要です。鍵は SYSTEM アカウントでしか読めないためです。PsExec を入れたくなければ、「SYSTEM ハイブのファイルを使う」方法を選んでください。", "Rights needed: administrator in Windows, plus PsExec from Microsoft, because only the SYSTEM account can read the keys. If you would rather not install PsExec, use a SYSTEM hive file instead.";
+    GuideRegPsexec: "コマンド プロンプトを「管理者として実行」で開き、次のコマンドを実行します。SYSTEM アカウントのコマンド プロンプトが開きます。", "Open Command Prompt with \"Run as administrator\" and run this command. A Command Prompt for the SYSTEM account opens.";
+    GuideRegCd: "開いたほうの窓で、次のコマンドを実行します。", "In the new window, run this command.";
+    GuideRegExport: "続けて、次のコマンドを実行します。bt.reg というファイルができます。", "Then run this command. It creates a file named bt.reg.";
+    GuideRegSelect: "このアプリの次の画面で、できたファイルの場所を入力します。C ドライブをマウントしていれば、その中の次の場所にあります。USB メモリーなどに写したファイルも使えます。", "On the next screen of this app, enter the location of the file. On a mounted C drive it is at the path below. A copy on a USB drive also works.";
+    GuidePsexecPage: "PsExec の入手先:", "Get PsExec from:";
+    GuideDeleteFile: "できたファイルには接続用の鍵が含まれます。使い終わったら消してください。", "The file contains the keys for your devices. Delete it when you are done.";
+    GuideUserName: "<ユーザー名>", "<user name>";
+
+    // 場所の指定
+    LocationDrive: "C ドライブをマウントした場所を選んでください。", "Choose where the C drive is mounted.";
+    LocationDriveNone: "マウント済みの Windows のドライブは見つかりませんでした。マウントした場所を入力してください。", "No mounted Windows drive was found. Enter where it is mounted.";
+    LocationHive: "SYSTEM ハイブのファイルの場所を入力してください。", "Enter the location of the SYSTEM hive file.";
+    LocationReg: ".reg ファイルの場所を入力してください。", "Enter the location of the .reg file.";
+    LocationInput: "場所を入力", "Enter a location";
+    LocationEmpty: "場所を入力してください。", "Enter a location first.";
+    SwitchSource: "別の場所から読み込むと、今の選択（{}）は取り消されます。続けますか。", "Reading from another location clears your current selection ({}). Continue?";
+    LoadingFrom: "読み込み元", "Reading from";
+
+    // 鮮度
+    StaleLead: "読み込んだ内容に、最近の変更が含まれていない可能性があります。", "Recent changes may be missing from what was read.";
+    StaleLogsMissing: "Windows がまだ書き込み終えていない変更があり、それを補う記録も見つかりません。", "Windows had not finished saving some changes, and the logs that would complete them were not found.";
+    StaleLogsIncomplete: "Windows がまだ書き込み終えていない変更のうち、一部しか反映できませんでした。", "Only some of the changes that Windows had not finished saving could be applied.";
+    StaleLogFormat: "Windows がまだ書き込み終えていない変更の記録が古い形式のため、反映できませんでした。", "The logs of unsaved changes are in an old format and could not be applied.";
+    StaleHibernated: "Windows が休止状態か、高速スタートアップで終了しています。最近ペアリングしたデバイスが含まれないことがあります。", "Windows is hibernated or was shut down with Fast Startup. Recently paired devices may be missing.";
+    StaleHibernationUnknown: "Windows が休止状態かどうかを確かめられませんでした。", "Could not check whether Windows is hibernated.";
+    FullShutdown: "最新の内容にするには、Windows を起動し、コマンド プロンプトで次のコマンドを実行して、完全にシャットダウンしてください。", "To get the latest content, start Windows and run this command in Command Prompt to shut down fully.";
+    StaleChoice: "目的のデバイスを以前からペアリングしている場合は、このまま続けられることがあります。", "If you paired the device a while ago, continuing may be fine.";
+
+    // 種別と状態
+    KindClassic: "Classic", "Classic";
+    KindLe: "BLE（実験的）", "BLE (experimental)";
+    KindDual: "Classic + BLE（実験的）", "Classic+BLE (experimental)";
+    StatusNotPaired: "未登録", "Not paired";
+    StatusPaired: "登録済み", "Paired";
+    StatusUnknown: "不明", "Unknown";
+    AdapterMissing: "この PC の Linux では見つかりません", "not found in Linux on this PC";
+    NoName: "名前なし", "No name";
+
+    // デバイス一覧
+    ColumnName: "名前", "Name";
+    ColumnAddress: "アドレス", "Address";
+    ColumnKind: "種別", "Type";
+    ColumnStatus: "Linux 側", "In Linux";
+    Adapter: "アダプター", "Adapter";
+    LinuxName: "Linux での名前", "Name in Linux";
+    Selected: "選択中", "Selected";
+    SelectionOf: "{}（全 {}）", "{} of {}";
+    CannotWrite: "書き込めません", "Cannot be written";
+    AlreadyWritten: "このアプリで書き込み済みです。", "Already written by this app.";
+    NothingSelected: "デバイスが選ばれていません。Space で選んでください。", "No device is selected. Press Space to select one.";
+    SelectionReduced: "読み直した内容にないか、書き込めなくなったため、選択から外しました: {}", "Removed from the selection because they are gone or can no longer be written: {}";
+    SideClassic: "Classic 側", "Classic side";
+    SideLe: "BLE 側", "BLE side";
+    OnlyClassic: "Classic 側だけを書き込みます。", "Only the Classic side will be written.";
+    OnlyLe: "BLE 側だけを書き込みます。", "Only the BLE side will be written.";
+    ReasonKeyLength: "鍵の長さが正しくありません", "a key has the wrong length";
+    ReasonMissing: "必要な値がそろっていません", "a required value is missing";
+    ReasonAddressType: "アドレスの種類が分かりません", "the address type is unknown";
+    ReasonNotIdentity: "一時的なアドレスで登録されているため、Linux では使えません", "it is registered with a temporary address that Linux cannot use";
+    ReasonEncSize: "鍵の強度の値が正しくありません", "the key strength value is invalid";
+
+    // 確認
+    HeadingNotes: "確かめること", "Before you continue";
+    HeadingDevices: "書き込むデバイス", "Devices to write";
+    CountCreate: "新規", "new";
+    CountReplace: "置き換え", "replacing";
+    CountReplaceIfExists: "登録があれば置き換え", "replacing if paired";
+    WillCreate: "新しく登録します", "Will be added";
+    WillReplace: "既存の登録を置き換えます", "Will replace the existing pairing";
+    WillReplaceIfExists: "登録があれば置き換えます", "Will replace the pairing if there is one";
+    ReplaceLoses: "置き換えるデバイスでは、Linux 側で付けた名前、信頼やブロックなどの設定は失われます。", "For replaced devices, settings made in Linux such as the name, trust and block are lost.";
+    KeepsServices: "対応サービスの一覧だけを引き継ぎます。元の設定はバックアップします。", "Only the list of supported services is kept. The old settings are backed up.";
+    WillTrust: "選んだデバイスを信頼済みとして登録します。接続のたびに許可を求めなくなります。", "The selected devices are registered as trusted. They can connect without asking each time.";
+    WillDisconnectAll: "再起動すると、すべての Bluetooth デバイスが一度切断されます。", "Restarting disconnects all Bluetooth devices for a moment.";
+    KeyboardNamed: "「{}」を使用中です。", "You are using \"{}\".";
+    KeyboardUnnamed: "Bluetooth キーボードを使用中です。", "You are using a Bluetooth keyboard.";
+    KeyboardInUse: "再起動してつながり直すまで（長いと約 5 分）は入力できません。書き込みと再起動は自動で進みます。戻らないときは、キーを押すか、キーボードの電源を入れ直してください。", "You cannot type until it reconnects after the restart (up to about 5 minutes). Writing and restarting continue on their own. If it does not come back, press a key or turn the keyboard off and on.";
+    KeyboardIsTarget: "設定が合わないと、このキーボードは再接続できません。USB か本体のキーボードで操作できることを確かめてから実行してください。元に戻すコマンドは、結果画面に表示します。", "This keyboard is one of the devices to write. If the settings do not match, it cannot reconnect. Make sure you can use a USB or built-in keyboard first. The result screen shows a command to undo the change.";
+    AdapterMissingEffect: "このアダプターをつなぐまで、書き込んだ設定は使われません。", "The settings are not used until this adapter is connected.";
+    UntrustedHelper: "root で実行するファイル", "File to run as root";
+    UntrustedHelperNote: "このファイルは、管理者以外でも書き換えられる場所にあります。心当たりのない場所なら、実行しないでください。", "This file can be changed by users other than the administrator. Do not continue if you do not recognize the location.";
+    NoSystemd: "この環境では、bluetooth サービスを自動で再起動できません。書き込んだ後、手動で再起動してください。", "The bluetooth service cannot be restarted automatically on this system. Restart it yourself after writing.";
+
+    // 書き込み中
+    AuthWaiting: "認証を待っています。", "Waiting for authentication.";
+    AuthPrompt: "書き込みには管理者の権限が必要です。{} で認証します。", "Writing needs administrator rights. Authenticate with {}.";
+    WritingLead: "終わるまで、このままお待ちください。", "Please wait until this finishes.";
+    WritingNoInput: "書き込みが終わるまで操作できません。終わると自動で次の画面に進みます。", "Keys are ignored until writing finishes. The next screen appears automatically.";
+    StagePrepare: "準備", "Prepare";
+    StageStop: "bluetooth サービスの停止", "Stop the bluetooth service";
+    StageWrite: "書き込み", "Write";
+    StageStart: "bluetooth サービスの起動", "Start the bluetooth service";
+    StageDone: "完了", "Done";
+    StageRunning: "実行中", "In progress";
+    StageWaiting: "待機中", "Waiting";
+
+    // 結果
+    HeadingWritten: "書き込みの結果", "Written devices";
+    HeadingService: "bluetooth サービス", "Bluetooth service";
+    HeadingUndo: "元に戻すには", "To undo";
+    HeadingFirstConnect: "最初の接続", "First connection";
+    SummaryWritten: "書き込みました", "Written";
+    SummaryNotWritten: "書き込めませんでした", "Not written";
+    ResultCreated: "新しく登録しました", "Registered";
+    ResultReplaced: "置き換えました", "Replaced";
+    ResultAlreadyExists: "既に登録があるため、書き込んでいません", "Not written because it is already paired";
+    ResultFailed: "書き込めませんでした。元の設定のままです", "Could not be written. The old settings are unchanged";
+    ResultRetryExists: "既に登録があったデバイスは、「やり直す」から置き換えとして確認し直せます。", "Devices that were already paired can be reviewed as replacements with \"Try again\".";
+    BackupAt: "元の設定のバックアップ:", "Backup of the old settings:";
+    RestoreWith: "元に戻すコマンド:", "Command to undo the change:";
+    RestartManually: "手動で再起動するコマンド:", "Command to restart it yourself:";
+    RestartManuallyOther: "OpenRC の例です。ほかの環境では、それぞれの方法で再起動してください。", "This is an example for OpenRC. On other systems, restart the service in their own way.";
+    CheckService: "サービスの状態を確かめるコマンド:", "Command to check the service:";
+    FirstConnect: "次のデバイスは、最初の 1 回だけ Linux 側から接続してください。デバイスの電源を入れ、デスクトップの Bluetooth 設定か、次のコマンドを使います。", "Connect to these devices from Linux the first time. Turn the device on, then use the Bluetooth settings of your desktop or this command.";
+    ServicesNotKept: "対応サービスの一覧は引き継げませんでした。", "The list of supported services could not be kept.";
+    ServiceRestarted: "bluetooth サービスを再起動しました。", "The bluetooth service was restarted.";
+    ServiceSkipped: "再起動していません。新しい設定は、bluetooth サービスを再起動するまで使われません。早めに再起動してください。", "Not restarted. The new settings are not used until the bluetooth service restarts. Restart it soon.";
+    ServiceNotNeeded: "書き込んだものがないため、再起動していません。", "Not restarted because nothing was written.";
+    ServiceStopFailed: "bluetooth サービスを停止できなかったため、書き込みませんでした。サービスは動いています。", "The bluetooth service could not be stopped, so nothing was written. The service is running.";
+    ServiceStopFailedOnly: "停止の確認はできませんでしたが、bluetooth サービスの再起動はできました。", "The stop could not be confirmed, but the bluetooth service was restarted.";
+    ServiceStartFailed: "bluetooth サービスを起動できませんでした。", "The bluetooth service could not be started.";
+    StartRetryScheduled: "しばらくすると（約 3 分以内）、もう一度自動で起動を試みます。", "It will be started again automatically in a while (within about 3 minutes).";
+    PowerNotRestored: "Bluetooth アダプターの電源が戻りません。デスクトップの Bluetooth 設定で電源を入れてください。", "The Bluetooth adapter did not turn back on. Turn it on in the Bluetooth settings of your desktop.";
+    PowerChecking: "電源と接続の状態を確かめています。", "Checking the power and connections.";
+    Reconnecting: "接続し直しています", "Reconnecting";
+    Reconnected: "接続しました", "Connected";
+    WakeDevice: "戻りません。キーを押すか、電源を入れ直してください", "Not back yet. Press a key on it, or turn it off and on";
+    RestartNowNote: "「今すぐ再起動」を選ぶと、すべての Bluetooth デバイスが一度切断されます。", "\"Restart now\" disconnects all Bluetooth devices for a moment.";
+
+    // エラー
+    ErrNotFound: "指定された場所が見つかりません。", "The location was not found.";
+    ErrPermission: "読み取る権限がありません。", "You do not have permission to read it.";
+    ErrIo: "読み取り中にエラーが起きました。", "An error occurred while reading.";
+    ErrNotAWindowsDrive: "Windows のドライブではないようです。", "This does not look like a Windows drive.";
+    ErrNotAHive: "SYSTEM ハイブのファイルではありません。", "This is not a SYSTEM hive file.";
+    ErrNotARegFile: "対応している .reg ファイルではありません。", "This is not a supported .reg file.";
+    ErrCorrupt: "ファイルの内容が壊れています。", "The file is damaged.";
+    ErrTooLarge: "ファイルが大きすぎます。", "The file is too large.";
+    ErrNoKeys: "Bluetooth の接続情報が見つかりません。", "No Bluetooth keys were found.";
+    ErrControlSet: "Windows の設定のうち、どれを使えばよいか決められません。", "Could not determine which Windows configuration to use.";
+    ErrAuthCancelled: "認証が取り消されました。何も書き込んでいません。", "Authentication was cancelled. Nothing was written.";
+    ErrAuthFailed: "認証されなかったか、補助コマンドを起動できませんでした。何も書き込んでいません。", "Authentication failed, or the helper could not be started. Nothing was written.";
+    ErrNoElevator: "管理者の権限で実行する手段が見つかりません。", "No way to run with administrator rights was found.";
+    ErrHelperMissing: "補助コマンド dualbooth-helper を起動できません。", "The helper program dualbooth-helper could not be started.";
+    ErrHelperVersion: "補助コマンドの版が、このアプリと合いません。何も書き込んでいません。", "The helper program does not match this app. Nothing was written.";
+    ErrHelperDied: "補助コマンドが途中で終了しました。どこまで書き込めたかは分かりません。", "The helper program stopped partway. It is unknown how much was written.";
+    ErrBusy: "前の処理が続いています。何も書き込んでいません。", "The previous operation is still running. Nothing was written.";
+    ErrPrepare: "書き込みの準備に失敗しました。何も書き込んでいません。", "Could not prepare for writing. Nothing was written.";
+    ErrRejected: "補助コマンドが内容を受け付けませんでした。何も書き込んでいません。", "The helper program did not accept the request. Nothing was written.";
+    ErrUnsafePath: "Bluetooth の設定の保存場所にシンボリックリンクなどがあるため、安全のため中止しました。何も書き込んでいません。", "Stopped for safety because the place for Bluetooth settings contains a symbolic link or is otherwise unsafe. Nothing was written.";
+    ErrSandboxDir: "DUALBOOTH_SANDBOX に、既にあるディレクトリを指定してください", "DUALBOOTH_SANDBOX must name an existing directory";
+    ErrTerminal: "端末を操作できませんでした", "Could not control the terminal";
+
+    // エラーのとき、次にできること
+    HeadingNext: "次にできること", "What you can do";
+    HintCheckPath: "綴りと、ドライブがマウントされているかを確かめてください。", "Check the spelling and whether the drive is mounted.";
+    HintPermission: "ファイルの権限を変えるか、読める場所に写してから指定してください。", "Change the file permissions, or copy the file somewhere you can read.";
+    HintIo: "ドライブの状態を確かめてから、やり直してください。", "Check the drive, then try again.";
+    HintDrive: "中に Windows フォルダーがある場所を指定してください。BitLocker を使っている場合は、解除してからマウントしてください。", "Choose the location that contains the Windows folder. If the drive uses BitLocker, unlock it before mounting.";
+    HintOtherMethod: "取得手順（?）を見て、正しいファイルを指定してください。方法を選び直すこともできます。", "See the how-to (?) and choose the right file, or go back and choose another method.";
+    HintRecreate: "ファイルを作り直すか、別の方法を試してください。", "Create the file again, or try another method.";
+    HintNoKeys: "書き出した範囲に Bluetooth の情報が含まれていないか、Windows にペアリング済みのデバイスがありません。「C ドライブを直接読む」方法を試してください。", "The exported part has no Bluetooth information, or no device is paired in Windows. Try reading the C drive directly.";
+    HintControlSet: "SYSTEM 全体か CurrentControlSet を書き出したファイルを使ってください。", "Use a file exported from all of SYSTEM or from CurrentControlSet.";
+    HintAuth: "もう一度認証するか、戻って内容を確かめてください。選択は残っています。", "Authenticate again, or go back and review. Your selection is kept.";
+    HintNoElevator: "pkexec、run0、sudo、doas のどれかを使えるようにしてください。", "Install one of pkexec, run0, sudo or doas.";
+    HintHelper: "dualbooth をインストールし直すか、このアプリと同じ場所に同じ版の dualbooth-helper を置いてください。", "Reinstall dualbooth, or put the matching dualbooth-helper next to this app.";
+    HintDied: "bluetooth サービスが止まっていれば、起動してください。やり直すと、同じ内容をもう一度書き込みます。", "If the bluetooth service is stopped, start it. Trying again writes the same content once more.";
+    HintBusy: "しばらく待ってから、やり直してください。", "Wait a while, then try again.";
+    HintNoSpace: "ディスクの空きが足りません。空きを増やしてから、やり直してください。", "The disk is full. Free some space, then try again.";
+    HintReadOnly: "保存場所が読み取り専用です。書き込めるようにしてから、やり直してください。", "The storage is read-only. Make it writable, then try again.";
+    HintPrepare: "/var/lib/bluetooth があり、書き込めることを確かめてください。", "Check that /var/lib/bluetooth exists and can be written.";
+    HintRejected: "戻って、選んだデバイスを確かめてください。", "Go back and check the selected devices.";
+    HintUnsafePath: "/var/lib/bluetooth とその中に、リンクや、ほかの利用者が書き換えられる場所がないか確かめてください。", "Check /var/lib/bluetooth for links and for places that other users can change.";
+    ErrorTarget: "対象", "Location";
+    ElevatorInUse: "認証に使うコマンド", "Command used to authenticate";
+    PartialResults: "終了するまでに届いた結果", "Results received before it stopped";
+}
+
+/// 取得手順の 1 項目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideItem {
+    Paragraph(TextId),
+    /// 番号を付ける操作。
+    Step(TextId),
+    /// 折り返しも省略もせずに 1 行で示すコマンド。
+    Command(&'static str),
+    /// C ドライブの中の場所。`{}` はユーザー名。
+    Path(&'static str),
+}
+
+/// 完全なシャットダウン。`/hybrid` を付けなければ、高速スタートアップの準備をしない。
+pub const SHUTDOWN: &str = "shutdown /s /t 0";
+
+pub fn guide(method: Method) -> &'static [GuideItem] {
+    use GuideItem::{Command, Paragraph, Path, Step};
+    use TextId::*;
+    match method {
+        Method::Drive => &[
+            Paragraph(GuideDrivePermission),
+            Step(GuideDriveShutdown),
+            Command(SHUTDOWN),
+            Step(GuideDriveMount),
+            Step(GuideDriveSelect),
+            Paragraph(GuideDriveNote),
+        ],
+        Method::Hive => &[
+            Paragraph(GuideHivePermission),
+            Step(GuideHiveOpen),
+            Step(GuideHiveSave),
+            Command(r#"reg save HKLM\SYSTEM "%USERPROFILE%\SYSTEM.hiv" /y"#),
+            Step(GuideHiveSelect),
+            Path("Users/{}/SYSTEM.hiv"),
+            Paragraph(GuideDeleteFile),
+        ],
+        Method::Reg => &[
+            Paragraph(GuideRegPermission),
+            Step(GuideRegPsexec),
+            Command("psexec -s -i cmd"),
+            Step(GuideRegCd),
+            Command(r"cd /d C:\Windows\Temp"),
+            Step(GuideRegExport),
+            Command(r"reg export HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters bt.reg"),
+            Step(GuideRegSelect),
+            Path("Windows/Temp/bt.reg"),
+            Paragraph(GuideDeleteFile),
+            Paragraph(GuidePsexecPage),
+            Command("https://learn.microsoft.com/en-us/sysinternals/downloads/psexec"),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_non_empty_locale_decides() {
+        let lang = |a: &str, b: &str, c: &str| {
+            Lang::from_locale([a, b, c].map(|v| (v != "-").then(|| v.to_owned())))
+        };
+        assert_eq!(lang("-", "-", "ja_JP.UTF-8"), Lang::Ja);
+        assert_eq!(lang("", "", "ja_JP.UTF-8"), Lang::Ja);
+        assert_eq!(lang("C", "ja_JP.UTF-8", "ja_JP.UTF-8"), Lang::En);
+        assert_eq!(lang("-", "ja", "en_US.UTF-8"), Lang::Ja);
+        assert_eq!(lang("-", "-", "-"), Lang::En);
+    }
+
+    #[test]
+    fn both_languages_take_the_same_values() {
+        for &id in TextId::ALL {
+            let count = |lang| text(lang, id).matches("{}").count();
+            assert_eq!(count(Lang::Ja), count(Lang::En), "{id:?}");
+            assert!(!text(Lang::Ja, id).is_empty() && !text(Lang::En, id).is_empty());
+        }
+    }
+}
