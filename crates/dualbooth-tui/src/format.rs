@@ -1,7 +1,7 @@
 //! 値とラベルを組み合わせた文字列と、表示幅の計算。
 
 use dualbooth_core::elevate::Elevator;
-use dualbooth_core::{Device, DeviceKind, LinuxStatus, Reason, Side, Unwritable};
+use dualbooth_core::{BdAddr, Device, DeviceKind, LinuxStatus, Reason, Side, Unwritable};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::text::{Lang, TextId, text};
@@ -63,11 +63,14 @@ pub fn plan_summary(lang: Lang, statuses: &[LinuxStatus]) -> String {
     })
     .collect();
     let heading = heading_count(lang, TextId::HeadingDevices, statuses.len());
-    let separator = match lang {
+    format!("{heading}: {}", join(lang, &parts))
+}
+
+fn join(lang: Lang, parts: &[String]) -> String {
+    parts.join(match lang {
         Lang::Ja => "、",
         Lang::En => ", ",
-    };
-    format!("{heading}: {}", parts.join(separator))
+    })
 }
 
 pub fn kind(lang: Lang, kind: DeviceKind) -> &'static str {
@@ -92,12 +95,31 @@ pub fn status(lang: Lang, status: LinuxStatus) -> &'static str {
     )
 }
 
-/// 一覧などに出す名前。
-pub fn device_name(lang: Lang, device: &Device) -> String {
-    match &device.name {
+/// デバイスの名前。どの名前を使うかは `App::name` などで決める。
+pub fn device_name(lang: Lang, name: Option<&str>) -> String {
+    match name {
         Some(name) => display_name(name),
         None => text(lang, TextId::NoName).to_owned(),
     }
+}
+
+/// `Example Mouse  0A:1B:2C:00:00:02`。同じ名前のデバイスを区別できるようにする。
+pub fn named_device(lang: Lang, name: Option<&str>, address: BdAddr) -> String {
+    format!("{}  {address}", device_name(lang, name))
+}
+
+/// `Example Mouse  0A:1B:2C:00:00:02: 接続しました`
+pub fn device_state(lang: Lang, name: Option<&str>, address: BdAddr, state: TextId) -> String {
+    format!(
+        "{}: {}",
+        named_device(lang, name, address),
+        text(lang, state)
+    )
+}
+
+/// `対象: Example Mouse、Example Keyboard`
+pub fn targets(lang: Lang, names: &[String]) -> String {
+    label_value(lang, TextId::UndoTargets, &join(lang, names))
 }
 
 /// 端末によって幅が変わる絵文字の合成をほどき、列がずれないようにする。

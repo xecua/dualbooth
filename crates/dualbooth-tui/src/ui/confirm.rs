@@ -66,7 +66,7 @@ pub(super) fn page(app: &App, mut w: Writer) -> Page {
                 w.styled(4, w.text(TextId::AdapterMissingEffect), Style::new());
             }
         }
-        let name = format::device_name(lang, device);
+        let name = format::device_name(lang, app.name(id));
         w.hanging("  - ", &name, w.theme.heading());
         let facts = format!("{}  {}", device.address, format::kind(lang, device.kind));
         let (plan, style) = match app.status(id) {

@@ -1,12 +1,13 @@
 //! 書き込み中の画面と、結果の画面。
 
+use dualbooth_core::Source;
 use dualbooth_core::protocol::{
     DeviceResult, PowerResult, ReconnectResult, Request, ServiceResult, ServicesResult, StageName,
 };
 use ratatui::style::Style;
 
 use super::page::{Page, Writer};
-use crate::app::{App, DeviceId, Outcome, Written};
+use crate::app::{App, Button, DeviceId, Outcome, Written};
 use crate::format;
 use crate::text::TextId;
 
@@ -64,19 +65,38 @@ pub(super) fn writing(app: &App, mut w: Writer) -> Page {
 }
 
 pub(super) fn page(app: &App, mut w: Writer) -> Page {
-    let outcome = &app.outcome;
-    summary(outcome, &mut w);
+    summary(&app.outcome, &mut w);
     service(app, &mut w);
     first_connection(app, &mut w);
     undo(app, &mut w);
+    devices(&app.outcome, &mut w);
+    Page::with_buttons(app, TextId::TitleResult, w)
+}
 
-    if !outcome.devices.is_empty() {
-        w.heading(w.text(TextId::HeadingWritten));
-        for (&id, written) in &outcome.devices {
-            device(app, id, written, &mut w);
+/// デバイスごとの結果を、読み込み元ごとにまとめて並べる。
+fn devices(outcome: &Outcome, w: &mut Writer) {
+    if outcome.devices.is_empty() {
+        return;
+    }
+    w.heading(w.text(TextId::HeadingWritten));
+    let mut sources: Vec<&Option<Source>> = Vec::new();
+    for written in outcome.devices.values() {
+        if !sources.contains(&&written.source) {
+            sources.push(&written.source);
         }
     }
-    Page::with_buttons(app, TextId::TitleResult, w)
+    for source in sources {
+        if let Some(source) = source {
+            let path = source.path().to_string_lossy();
+            let line = format::label_value(w.lang, TextId::LoadingFrom, &path);
+            w.styled(0, &line, Style::new());
+        }
+        for (&id, written) in &outcome.devices {
+            if written.source == *source {
+                device(id, written, w);
+            }
+        }
+    }
 }
 
 fn summary(outcome: &Outcome, w: &mut Writer) {
@@ -102,32 +122,30 @@ fn summary(outcome: &Outcome, w: &mut Writer) {
 
 fn service(app: &App, w: &mut Writer) {
     let outcome = &app.outcome;
-    let Some((result, is_scheduled)) = outcome.service else {
-        return;
-    };
     w.heading(w.text(TextId::HeadingService));
+    let result = outcome.service.map(|(result, _)| result);
     match result {
-        ServiceResult::Restarted => w.paragraph(TextId::ServiceRestarted),
-        ServiceResult::Skipped if outcome.written_count() == 0 => {
-            w.paragraph(TextId::ServiceNotNeeded);
+        None => w.warning(w.text(TextId::ServiceUnknown)),
+        Some(ServiceResult::Restarted) => w.paragraph(TextId::ServiceRestarted),
+        Some(ServiceResult::Skipped) if outcome.needs_restart => {
+            w.warning(w.text(TextId::ServiceSkipped));
         }
-        ServiceResult::Skipped => w.warning(w.text(TextId::ServiceSkipped)),
-        ServiceResult::StopFailed if outcome.is_restart_only => {
+        Some(ServiceResult::Skipped) => w.paragraph(TextId::ServiceNotNeeded),
+        Some(ServiceResult::StopFailed) if outcome.is_restart_only => {
             w.warning(w.text(TextId::ServiceStopFailedOnly));
         }
-        ServiceResult::StopFailed => w.warning(w.text(TextId::ServiceStopFailed)),
-        ServiceResult::StartFailed => {
+        Some(ServiceResult::StopFailed) => w.warning(w.text(TextId::ServiceStopFailed)),
+        Some(ServiceResult::StartFailed) => {
             w.hanging("! ", w.text(TextId::ServiceStartFailed), w.theme.error());
-            if is_scheduled {
-                w.styled(2, w.text(TextId::StartRetryScheduled), Style::new());
-            }
         }
     }
-    let is_untouched = result == ServiceResult::Skipped && outcome.written_count() == 0;
-    if result != ServiceResult::Restarted && !is_untouched {
+    if let Some((ServiceResult::StartFailed, true)) = outcome.service {
+        w.styled(2, w.text(TextId::StartRetryScheduled), Style::new());
+    }
+    if outcome.needs_restart || result == Some(ServiceResult::StopFailed) {
         manual_restart(app, w);
     }
-    if app.buttons().contains(&crate::app::Button::RestartNow) {
+    if app.buttons().contains(&Button::RestartNow) {
         w.note(TextId::RestartNowNote);
     }
 
@@ -135,19 +153,6 @@ fn service(app: &App, w: &mut Writer) {
         w.warning(w.text(TextId::PowerNotRestored));
     }
     for &(address, result) in &outcome.reconnect {
-        // 名前は、BlueZ のもの、読み込んだものの順に探す。
-        let linux_name = app
-            .bluez
-            .iter()
-            .flat_map(|b| &b.devices)
-            .find(|d| d.address == address)
-            .and_then(|d| d.name.as_deref().map(format::display_name));
-        let name = linux_name
-            .or_else(|| {
-                let (_, device) = app.devices().find(|(_, d)| d.address == address)?;
-                device.name.as_deref().map(format::display_name)
-            })
-            .unwrap_or_else(|| address.to_string());
         let (state, style) = match result {
             ReconnectResult::Trying => (TextId::Reconnecting, Style::new()),
             ReconnectResult::Connected => (TextId::Reconnected, w.theme.success()),
@@ -155,15 +160,13 @@ fn service(app: &App, w: &mut Writer) {
                 (TextId::WakeDevice, w.theme.warning())
             }
         };
-        w.hanging("- ", &format!("{name}: {}", w.text(state)), style);
+        let name = app.reconnected_name(address);
+        let line = format::device_state(w.lang, name, address, state);
+        w.hanging("- ", &line, style);
     }
-    let is_settling = !outcome.is_finished && result == ServiceResult::Restarted;
-    if is_settling
-        && !outcome
-            .reconnect
-            .iter()
-            .any(|(_, r)| *r == ReconnectResult::Trying)
-    {
+    let is_trying = |(_, r): &(_, ReconnectResult)| *r == ReconnectResult::Trying;
+    let is_settling = !outcome.is_finished && result == Some(ServiceResult::Restarted);
+    if is_settling && !outcome.reconnect.iter().any(is_trying) {
         w.note(TextId::PowerChecking);
     }
 }
@@ -191,11 +194,15 @@ fn needs_first_connection(written: &Written) -> bool {
 }
 
 fn first_connection(app: &App, w: &mut Writer) {
+    let is_connected = |id: &DeviceId| {
+        let connected = (id.1, ReconnectResult::Connected);
+        app.outcome.reconnect.contains(&connected)
+    };
     let targets: Vec<&DeviceId> = app
         .outcome
         .devices
         .iter()
-        .filter(|(_, written)| needs_first_connection(written))
+        .filter(|(id, written)| needs_first_connection(written) && !is_connected(id))
         .map(|(id, _)| id)
         .collect();
     if targets.is_empty() {
@@ -204,48 +211,57 @@ fn first_connection(app: &App, w: &mut Writer) {
     w.heading(w.text(TextId::HeadingFirstConnect));
     w.paragraph(TextId::FirstConnect);
     for id in targets {
-        let name = app.device(*id).map(|d| format::device_name(w.lang, d));
-        w.hanging("- ", &name.unwrap_or_default(), Style::new());
+        let name = format::device_name(w.lang, app.result_name(*id));
+        w.hanging("- ", &name, Style::new());
         w.command(&format!("bluetoothctl connect {}", id.1));
     }
 }
 
-fn undo(app: &App, w: &mut Writer) {
-    // バックアップは <日時>/<アダプター>/<デバイス>/info にある。日時のディレクトリだけを示す。
-    let mut backups: Vec<&str> = app
-        .outcome
-        .devices
-        .values()
-        .filter_map(|written| written.backup.as_deref())
-        .map(|path| path.rsplitn(4, '/').last().unwrap_or(path))
-        .collect();
-    backups.sort_unstable();
-    backups.dedup();
-    if backups.is_empty() && app.outcome.scripts.is_empty() {
+/// 置き換える前の設定への戻し方と、そのバックアップの場所。
+pub(super) fn undo(app: &App, w: &mut Writer) {
+    let undos = &app.outcome.undos;
+    if undos.is_empty() {
         return;
     }
-    w.heading(w.text(TextId::HeadingUndo));
-    if !app.outcome.scripts.is_empty() {
-        w.paragraph(TextId::RestoreWith);
-        for script in &app.outcome.scripts {
-            let command = format!("sh {}", format::shell_path(script));
-            w.command(&format::root_command(app.elevator(), &command));
+    // 1 回しか置き換えていなければ、対象はデバイスごとの結果と同じなので書かない。
+    let has_many = undos.len() > 1;
+    let lang = w.lang;
+    let targets = |w: &mut Writer, devices: &mut dyn Iterator<Item = &DeviceId>| {
+        if has_many {
+            let names: Vec<String> = devices
+                .map(|id| format::device_name(lang, app.result_name(*id)))
+                .collect();
+            w.styled(2, &format::targets(lang, &names), Style::new());
         }
+    };
+
+    w.heading(w.text(TextId::HeadingUndo));
+    w.paragraph(TextId::RestoreWith);
+    if has_many {
+        w.paragraph(TextId::RestoreInOrder);
     }
-    if !backups.is_empty() {
-        w.paragraph(TextId::BackupAt);
-        for backup in backups {
-            w.command(backup);
+    // 新しいものから戻すと、最後に最初のバックアップの内容になる。
+    for undo in undos.iter().rev() {
+        let command = format!("sh {}", format::shell_path(&undo.script));
+        w.command(&format::root_command(app.elevator(), &command));
+        targets(w, &mut undo.devices.iter());
+    }
+    for (label, is_original) in [(TextId::BackupAt, true), (TextId::BackupOfWritten, false)] {
+        let backups = app.outcome.first_backups(is_original);
+        if !backups.is_empty() {
+            w.paragraph(label);
+        }
+        for (directory, devices) in backups {
+            w.command(directory);
+            targets(w, &mut devices.iter());
         }
     }
 }
 
 /// 1 台の結果。
-pub(super) fn device(app: &App, id: DeviceId, written: &Written, w: &mut Writer) {
-    let name = app
-        .device(id)
-        .map_or_else(String::new, |d| format::device_name(w.lang, d));
-    w.hanging("- ", &format!("{name}  {}", id.1), w.theme.heading());
+pub(super) fn device(id: DeviceId, written: &Written, w: &mut Writer) {
+    let line = format::named_device(w.lang, written.name.as_deref(), id.1);
+    w.hanging("- ", &line, w.theme.heading());
     match written.result {
         DeviceResult::Created => w.styled(2, w.text(TextId::ResultCreated), w.theme.success()),
         DeviceResult::Replaced => w.styled(2, w.text(TextId::ResultReplaced), w.theme.success()),

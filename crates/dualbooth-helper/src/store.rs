@@ -762,6 +762,31 @@ mod tests {
         assert_clean(&sandbox);
     }
 
+    /// 結果画面に示す順（新しいものから）に実行すると、最初の設定に戻る。
+    #[test]
+    fn running_the_newest_restore_script_first_returns_to_the_original() {
+        let sandbox = Sandbox::new();
+        sandbox.existing(ADAPTER, A, &old_info());
+        let mut scripts: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            let (_, events) = write(&sandbox, true, &[device(A, true)]);
+            scripts.extend(events.into_iter().filter_map(|e| match e {
+                HelperEvent::Restore { script } => Some(script),
+                _ => None,
+            }));
+        }
+        assert_eq!(scripts.len(), 3);
+        for script in scripts.iter().rev() {
+            assert_ne!(fs::read_to_string(info(&sandbox, A)).unwrap(), old_info());
+            let output = std::process::Command::new("/bin/sh")
+                .arg(script)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        assert_eq!(fs::read_to_string(info(&sandbox, A)).unwrap(), old_info());
+    }
+
     #[test]
     fn services_written_during_the_stop_are_kept() {
         let sandbox = Sandbox::new();

@@ -210,6 +210,11 @@ impl Page {
                 &[&format::device_count(lang, count)],
             ),
             Notice::NoInput => text(lang, TextId::WritingNoInput).to_owned(),
+            Notice::UnwrittenNotListed(count) => format::fill(
+                lang,
+                TextId::UnwrittenNotListed,
+                &[&format::device_count(lang, count)],
+            ),
         });
     }
 

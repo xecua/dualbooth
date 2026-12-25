@@ -90,7 +90,7 @@ pub(super) fn page(app: &App, mut w: Writer) -> Page {
             };
             let row = columns.row(
                 mark,
-                &format::device_name(w.lang, device),
+                &format::device_name(w.lang, app.name(id)),
                 &device.address.to_string(),
                 format::kind(w.lang, device.kind),
                 format::status(w.lang, app.status(id)),
@@ -146,13 +146,10 @@ pub(super) fn page(app: &App, mut w: Writer) -> Page {
 /// フォーカスのあるデバイスの、行に収まらない情報。
 fn detail(app: &App, mut w: Writer, id: DeviceId, device: &Device) -> Vec<Line<'static>> {
     let lang = w.lang;
-    let name = format::device_name(lang, device);
+    let name = format::device_name(lang, app.name(id));
     w.styled(0, &name, Style::new());
     if device.name.is_none()
-        && let Some(linux_name) = app
-            .bluez
-            .as_ref()
-            .and_then(|b| b.device(id.0, id.1)?.name.as_deref())
+        && let Some(linux_name) = app.linux_name(id)
     {
         let linux_name = format::display_name(linux_name);
         let line = format::label_value(lang, TextId::LinuxName, &linux_name);

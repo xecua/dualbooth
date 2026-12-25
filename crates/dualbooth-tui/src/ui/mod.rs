@@ -297,6 +297,105 @@ mod tests {
         check(&app, size);
     }
 
+    fn replaced(address: BdAddr, date: &str) -> HelperEvent {
+        HelperEvent::Device {
+            adapter: ADAPTER,
+            address,
+            result: DeviceResult::Replaced,
+            backup: Some(format!(
+                "/var/lib/dualbooth/backups/{date}/{ADAPTER}/{address}/info"
+            )),
+            services: Some(ServicesResult::DroppedKind),
+        }
+    }
+
+    #[test]
+    fn repeated_replacements_show_how_to_return_to_the_first_settings() {
+        for lang in [Lang::Ja, Lang::En] {
+            let size = (80, 24);
+            let mut app = app(lang, size);
+            press(&mut app, &[Enter, Enter]);
+            app.update(Event::Loaded(Ok(loaded())));
+            press(&mut app, &[Right, Enter, Char(' ')]);
+            let address = app.selected()[0].1;
+            for date in ["20261224T090000Z", "20261224T100000Z"] {
+                press(&mut app, &[Enter, Right, Enter]);
+                let service = HelperEvent::Service {
+                    result: ServiceResult::Restarted,
+                    retry_scheduled: None,
+                };
+                let connected = HelperEvent::Reconnect {
+                    address,
+                    result: ReconnectResult::Connected,
+                };
+                let ready = HelperEvent::Ready { version: VERSION };
+                for event in [ready, replaced(address, date), service] {
+                    app.update(Event::Helper(event));
+                }
+                assert!(check(&app, size).contains(text(lang, TextId::HeadingFirstConnect)));
+                app.update(Event::Helper(connected));
+                app.update(Event::Helper(HelperEvent::Done));
+                if date.contains("T09") {
+                    let targets = text(lang, TextId::UndoTargets).to_owned() + ":";
+                    assert!(!check(&app, size).contains(&targets), "1 回なら対象は自明");
+                    press(&mut app, &[Esc]);
+                }
+            }
+            let shown = check(&app, size);
+            // つながったデバイスに、もう一度つなぐ案内を出さない。
+            assert!(!shown.contains(text(lang, TextId::HeadingFirstConnect)));
+            let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+            let order = squeeze(text(lang, TextId::RestoreInOrder));
+            assert!(squeeze(&shown).contains(&order));
+            let lines: Vec<&str> = shown.lines().collect();
+            let position = |line: &str| lines.iter().position(|l| *l == line);
+            let root = "/var/lib/dualbooth/backups";
+            let newer = position(&format!("pkexec sh {root}/20261224T100000Z/restore.sh"));
+            let older = position(&format!("pkexec sh {root}/20261224T090000Z/restore.sh"));
+            assert!(newer.is_some() && newer < older, "新しいものから戻す");
+            assert!(position(&format!("{root}/20261224T090000Z")).is_some());
+            assert_eq!(position(&format!("{root}/20261224T100000Z")), None);
+        }
+    }
+
+    #[test]
+    fn a_sudden_end_shows_how_to_undo() {
+        for lang in [Lang::Ja, Lang::En] {
+            let size = (80, 24);
+            let mut app = app(lang, size);
+            press(&mut app, &[Enter, Enter]);
+            app.update(Event::Loaded(Ok(loaded())));
+            press(&mut app, &[Right, Enter, Char(' ')]);
+            let address = app.selected()[0].1;
+            press(&mut app, &[Enter, Right, Enter]);
+            for event in [
+                HelperEvent::Ready { version: VERSION },
+                HelperEvent::Stage {
+                    name: dualbooth_core::protocol::StageName::Writing,
+                },
+                replaced(address, "20261224T090000Z"),
+            ] {
+                app.update(Event::Helper(event));
+            }
+            app.update(Event::HelperExited {
+                code: Some(137),
+                ready_seen: true,
+                done_seen: false,
+            });
+            let directory = "/var/lib/dualbooth/backups/20261224T090000Z";
+            let command = format!("pkexec sh {directory}/restore.sh");
+            let has_undo = |shown: &str| {
+                shown.lines().any(|l| l == command) && shown.lines().any(|l| l == directory)
+            };
+            assert!(has_undo(&check(&app, size)));
+            press(&mut app, &[Esc, Esc, Char('r')]);
+            assert_eq!(app.screen(), ScreenId::Result);
+            let shown = check(&app, size);
+            assert!(has_undo(&shown));
+            assert!(shown.contains("systemctl restart bluetooth"));
+        }
+    }
+
     #[test]
     fn every_load_error_fits() {
         let path = std::path::PathBuf::from("/x");

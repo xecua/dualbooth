@@ -92,6 +92,7 @@ fn event_loop(mut app: App, config: Config, sandbox: Option<PathBuf>) -> std::io
     let (sender, receiver) = channel();
     let worker = Worker::new(sender, sandbox);
     let mut screen = Screen::open()?;
+    terminal::watch(Arc::clone(&is_stopping));
     let size = screen.terminal.size()?;
     app.update(Event::Resize(size.width, size.height));
 
@@ -157,6 +158,110 @@ fn announce(lang: Lang, elevator: Elevator) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CHILD_DIR: &str = "DUALBOOTH_TEST_CHILD_DIR";
+
+    /// 下のテストが擬似端末の中で起動する、イベントループだけの子プロセス。
+    #[test]
+    fn event_loop_in_a_terminal() {
+        let Some(dir) = std::env::var_os(CHILD_DIR).map(PathBuf::from) else {
+            return;
+        };
+        std::fs::write(dir.join("pid"), std::process::id().to_string()).unwrap();
+        let config = Config {
+            lang: Lang::En,
+            color: ColorMode::None,
+            sandbox: true,
+        };
+        let env = Environment {
+            drives: vec![],
+            elevators: vec![],
+            systemd: true,
+            untrusted_helper: None,
+        };
+        event_loop(App::new(config, env), config, Some(dir)).unwrap();
+    }
+
+    /// 条件を満たすまで待つ。満たさなければ `false`。
+    fn wait_until(limit: Duration, condition: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while !condition() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// テストが途中で失敗しても、擬似端末を残さない。
+    struct Terminal(std::process::Child);
+
+    impl Drop for Terminal {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// `has_signal` が偽なら、別のセッションで動かし、端末を閉じたときの SIGHUP が
+    /// 届かないようにする。
+    fn closing_the_terminal_ends_the_process(has_signal: bool) {
+        let dir = dualbooth_testkit::Sandbox::new();
+        let exe = std::env::current_exe().unwrap();
+        let quote = |s: &str| format::shell_path(s);
+        let session = if has_signal { "" } else { "setsid --wait " };
+        let command = format!(
+            "stty cols 80 rows 24; exec {session}{} --exact --nocapture tests::event_loop_in_a_terminal",
+            quote(exe.to_str().unwrap())
+        );
+        // 擬似端末は util-linux の script に作らせる。止めると、端末を閉じたのと同じになる。
+        let terminal = std::process::Command::new("script")
+            .args(["--quiet", "--command", &command, "/dev/null"])
+            .env(CHILD_DIR, dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("util-linux の script が必要");
+        let mut terminal = Terminal(terminal);
+        let mut output = terminal.0.stdout.take().unwrap();
+        // 読まないと出力が詰まるので、読み続けながら最初の画面が出るのを待つ。
+        let (sender, drawn) = channel();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut buffer = [0; 4096];
+            while let Ok(count @ 1..) = std::io::Read::read(&mut output, &mut buffer) {
+                seen.extend_from_slice(&buffer[..count]);
+                if String::from_utf8_lossy(&seen).contains("dualbooth") {
+                    let _ = sender.send(());
+                }
+            }
+        });
+        drawn
+            .recv_timeout(Duration::from_secs(20))
+            .expect("画面が出ない");
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let process = Path::new("/proc").join(pid);
+        assert!(process.exists());
+
+        drop(terminal);
+        let has_ended = || {
+            // 親が先に消えて回収を待っているだけのものは、終わったとみなす。
+            std::fs::read_to_string(process.join("stat")).map_or(true, |stat| stat.contains(") Z "))
+        };
+        assert!(wait_until(Duration::from_secs(10), has_ended));
+    }
+
+    #[test]
+    fn closing_the_terminal_ends_the_process_with_a_signal() {
+        closing_the_terminal_ends_the_process(true);
+    }
+
+    #[test]
+    fn closing_the_terminal_ends_the_process_without_a_signal() {
+        closing_the_terminal_ends_the_process(false);
+    }
 
     #[test]
     fn a_wrong_sandbox_never_means_the_real_machine() {

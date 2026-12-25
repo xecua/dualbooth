@@ -55,3 +55,5 @@ cargo test --workspace
 ```
 
 一般ユーザーで実行してください。root では、補助コマンドが sandbox での実行を拒否するため失敗します。
+
+端末を閉じたときのテストは、util-linux の `script` と `setsid` で擬似端末を作ります。

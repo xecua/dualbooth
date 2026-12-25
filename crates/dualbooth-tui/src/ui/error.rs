@@ -1,12 +1,12 @@
 //! 失敗の原因と、次にできることを示す画面。
 
 use dualbooth_core::LoadError;
-use dualbooth_core::protocol::{PrepareCode, Request};
+use dualbooth_core::protocol::PrepareCode;
 use ratatui::style::Style;
 
 use super::page::{Page, Writer};
 use super::result;
-use crate::app::{App, Failure};
+use crate::app::{App, ErrorState, Failure};
 use crate::format;
 use crate::text::TextId;
 
@@ -81,26 +81,21 @@ pub(super) fn page(app: &App, mut w: Writer) -> Page {
             w.command("systemctl status bluetooth");
         }
         result::manual_restart(app, &mut w);
-        partial_results(app, error.request(), &mut w);
+        partial_results(app, error, &mut w);
+        result::undo(app, &mut w);
     }
     Page::with_buttons(app, TextId::TitleError, w)
 }
 
 /// 途中で終わるまでに届いた結果。
-fn partial_results(app: &App, request: Option<&Request>, w: &mut Writer) {
-    let Some(Request::Write { devices, .. }) = request else {
-        return;
-    };
-    let received: Vec<_> = devices
-        .iter()
-        .map(|d| (d.adapter, d.address))
-        .filter_map(|id| Some((id, app.outcome.devices.get(&id)?)))
-        .collect();
-    if received.is_empty() {
+fn partial_results(app: &App, error: &ErrorState, w: &mut Writer) {
+    if error.received.is_empty() {
         return;
     }
     w.heading(w.text(TextId::PartialResults));
-    for (id, written) in received {
-        result::device(app, id, written, w);
+    for id in &error.received {
+        if let Some(written) = app.outcome.devices.get(id) {
+            result::device(*id, written, w);
+        }
     }
 }

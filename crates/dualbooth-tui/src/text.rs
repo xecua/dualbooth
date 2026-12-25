@@ -151,6 +151,7 @@ texts! {
     CannotWrite: "書き込めません", "Cannot be written";
     AlreadyWritten: "このアプリで書き込み済みです。", "Already written by this app.";
     NothingSelected: "デバイスが選ばれていません。Space で選んでください。", "No device is selected. Press Space to select one.";
+    UnwrittenNotListed: "書き込めなかったデバイスのうち、今の一覧では選べないものがあります（{}）。元の場所を読み込み直してください。", "Some devices that were not written cannot be selected in this list ({}). Read the original location again.";
     SelectionReduced: "読み直した内容にないか、書き込めなくなったため、選択から外しました: {}", "Removed from the selection because they are gone or can no longer be written: {}";
     SideClassic: "Classic 側", "Classic side";
     SideLe: "BLE 側", "BLE side";
@@ -210,6 +211,9 @@ texts! {
     ResultFailed: "書き込めませんでした。元の設定のままです", "Could not be written. The old settings are unchanged";
     ResultRetryExists: "既に登録があったデバイスは、「やり直す」から置き換えとして確認し直せます。", "Devices that were already paired can be reviewed as replacements with \"Try again\".";
     BackupAt: "元の設定のバックアップ:", "Backup of the old settings:";
+    BackupOfWritten: "このアプリで新しく登録した設定のバックアップ:", "Backup of the settings first registered by this app:";
+    RestoreInOrder: "上から順にすべて実行すると、最初に置き換える前の設定に戻ります。", "Run all of them from top to bottom to return to the settings before the first replacement.";
+    UndoTargets: "対象", "For";
     RestoreWith: "元に戻すコマンド:", "Command to undo the change:";
     RestartManually: "手動で再起動するコマンド:", "Command to restart it yourself:";
     RestartManuallyOther: "OpenRC の例です。ほかの環境では、それぞれの方法で再起動してください。", "This is an example for OpenRC. On other systems, restart the service in their own way.";
@@ -218,6 +222,7 @@ texts! {
     ServicesNotKept: "対応サービスの一覧は引き継げませんでした。", "The list of supported services could not be kept.";
     ServiceRestarted: "bluetooth サービスを再起動しました。", "The bluetooth service was restarted.";
     ServiceSkipped: "再起動していません。新しい設定は、bluetooth サービスを再起動するまで使われません。早めに再起動してください。", "Not restarted. The new settings are not used until the bluetooth service restarts. Restart it soon.";
+    ServiceUnknown: "補助コマンドが途中で終了したため、サービスの状態が分かりません。新しい設定を使うには、再起動が必要です。", "The state of the service is unknown because the helper program stopped partway. A restart is needed to use the new settings.";
     ServiceNotNeeded: "書き込んだものがないため、再起動していません。", "Not restarted because nothing was written.";
     ServiceStopFailed: "bluetooth サービスを停止できなかったため、書き込みませんでした。サービスは動いています。", "The bluetooth service could not be stopped, so nothing was written. The service is running.";
     ServiceStopFailedOnly: "停止の確認はできませんでしたが、bluetooth サービスの再起動はできました。", "The stop could not be confirmed, but the bluetooth service was restarted.";
