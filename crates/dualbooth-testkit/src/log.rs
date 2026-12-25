@@ -39,7 +39,7 @@ impl HiveFiles {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogShape {
-    /// 1 つのログに 2 エントリ。
+    /// 変更は LOG1 の 2 エントリだけにある。LOG2 には、適用済みのエントリだけがある。
     OneLog,
     /// 2 つのログに分かれる。先に適用するのは LOG2 のほう。
     SplitAcrossTwo,
@@ -89,19 +89,21 @@ pub fn dirty_hive(before: &FakeRegistry, after: &FakeRegistry, shape: LogShape) 
     // 適用済みの内容。適用すると `before` に戻ってしまう。
     let old_page: Page<'_> = (0, &before[PAGE..2 * PAGE]);
     let old = |sequence| entry(sequence, &[old_page]);
+    // 正しい形式だが、適用済みのエントリしかないログ。Windows も適用しない。
+    let flushed = || log(FIRST - 3, &[old(FIRST - 3), old(FIRST - 2)]);
 
     let mut primary = before.clone();
     primary[..SECTOR].copy_from_slice(&base_block(&before, FIRST, FLUSHED, 0));
 
     let (log1, log2) = match shape {
-        LogShape::OneLog => (Some(full()), Some(vec![])),
+        LogShape::OneLog => (Some(full()), Some(flushed())),
         LogShape::SplitAcrossTwo => (
             Some(log(FIRST + 1, &[entry(FIRST + 1, back)])),
             Some(log(FIRST, &[entry(FIRST, front)])),
         ),
         LogShape::WithOldEntries => (
             Some([full(), old(FIRST - 5), old(FIRST - 4)].concat()),
-            Some(log(FIRST - 3, &[old(FIRST - 3), old(FIRST - 2)])),
+            Some(flushed()),
         ),
         LogShape::BadPrimaryChecksum => {
             primary[36..40].fill(0xff);
@@ -118,7 +120,7 @@ pub fn dirty_hive(before: &FakeRegistry, after: &FakeRegistry, shape: LogShape) 
             torn[half..].fill(0);
             (
                 Some(log(FIRST, &[entry(FIRST, &pages), torn])),
-                Some(vec![]),
+                Some(flushed()),
             )
         }
         LogShape::Gap => (

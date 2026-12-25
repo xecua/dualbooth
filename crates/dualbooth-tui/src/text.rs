@@ -121,8 +121,8 @@ texts! {
 
     // 鮮度
     StaleLead: "読み込んだ内容に、最近の変更が含まれていない可能性があります。", "Recent changes may be missing from what was read.";
-    StaleLogsMissing: "Windows がまだ書き込み終えていない変更があり、それを補う記録も見つかりません。", "Windows had not finished saving some changes, and the logs that would complete them were not found.";
-    StaleLogsIncomplete: "Windows がまだ書き込み終えていない変更のうち、一部しか反映できませんでした。", "Only some of the changes that Windows had not finished saving could be applied.";
+    StaleLogsMissing: "Windows がまだ書き込み終えていない変更があり、それを補う記録も見つかりません。ハイブを写して使っている場合は、ハイブと .LOG1、.LOG2 の 3 つを、元の名前のまま同じ場所に写してください。", "Windows had not finished saving some changes, and the logs that would complete them were not found. If you are using a copy of the hive, copy all three files (the hive, .LOG1 and .LOG2) to the same place with their original names.";
+    StaleLogsIncomplete: "Windows がまだ書き込み終えていない変更の一部が、含まれていない可能性があります。ハイブを写して使っている場合は、ハイブと .LOG1、.LOG2 の 3 つを、元の名前のまま同じ場所に写してください。", "Some changes that Windows had not finished saving may be missing. If you are using a copy of the hive, copy all three files (the hive, .LOG1 and .LOG2) to the same place with their original names.";
     StaleLogFormat: "Windows がまだ書き込み終えていない変更の記録が古い形式のため、反映できませんでした。", "The logs of unsaved changes are in an old format and could not be applied.";
     StaleHibernated: "Windows が休止状態か、高速スタートアップで終了しています。最近ペアリングしたデバイスが含まれないことがあります。", "Windows is hibernated or was shut down with Fast Startup. Recently paired devices may be missing.";
     StaleHibernationUnknown: "Windows が休止状態かどうかを確かめられませんでした。", "Could not check whether Windows is hibernated.";
@@ -353,6 +353,22 @@ mod tests {
         assert_eq!(lang("C", "ja_JP.UTF-8", "ja_JP.UTF-8"), Lang::En);
         assert_eq!(lang("-", "ja", "en_US.UTF-8"), Lang::Ja);
         assert_eq!(lang("-", "-", "-"), Lang::En);
+    }
+
+    /// 写し忘れでも名前の変更でも起きるので、どちらの警告でも同じ直し方を示す。
+    #[test]
+    fn both_log_warnings_tell_how_to_copy_the_files() {
+        for (lang, start) in [
+            (Lang::Ja, "ハイブを写して"),
+            (Lang::En, "If you are using a copy"),
+        ] {
+            let [missing, incomplete] = [TextId::StaleLogsMissing, TextId::StaleLogsIncomplete]
+                .map(|id| {
+                    let text = text(lang, id);
+                    &text[text.find(start).expect("写し方がない")..]
+                });
+            assert_eq!(missing, incomplete);
+        }
     }
 
     #[test]

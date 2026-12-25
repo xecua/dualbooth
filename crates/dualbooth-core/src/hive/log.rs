@@ -137,9 +137,12 @@ impl<'a> Log<'a> {
     }
 }
 
+/// Windows 8.1 以降の SYSTEM には、.LOG1 と .LOG2 の両方がある。
+const LOG_COUNT: usize = 2;
+
 /// 主ファイルが未反映（dirty）なら、隣のログを適用する。
 ///
-/// `logs` は .LOG1 と .LOG2 のうち、あるものの内容。
+/// `logs` は .LOG1 と .LOG2 のうち、あるものの内容。足りなければ、写し忘れとみなす。
 pub(crate) fn recover(primary: Vec<u8>, logs: &[Vec<u8>]) -> Result<Recovered, LoadError> {
     recover_with_limit(primary, logs, MAX_FILE_LEN)
 }
@@ -196,16 +199,21 @@ fn recover_with_limit(
         usable = vec![latest];
     }
 
+    // 使えないログに何が入っていたかは分からないので、もう片方を適用できても知らせる。
+    let has_unusable_log = new_logs.len() < LOG_COUNT;
+    // 番号がつながらずに適用しないログも含めて、先に全部を読む。
+    let usable: Vec<_> = usable.into_iter().map(|l| (l, l.entries())).collect();
+    let has_unreadable_log = usable.iter().any(|(_, (entries, _))| entries.is_empty());
+
     let mut applied = 0;
     let mut last = None;
     let mut ends = Vec::new();
-    for log in usable {
+    for (log, (entries, end)) in &usable {
         if last.is_some_and(|last: u32| log.header.primary != last.wrapping_add(1)) {
             break;
         }
-        let (entries, end) = log.entries();
-        ends.push((log, end));
-        for entry in &entries {
+        ends.push((log, *end));
+        for entry in entries {
             apply(&mut data, entry, max_len)?;
             last = Some(entry.sequence);
             applied += 1;
@@ -215,14 +223,16 @@ fn recover_with_limit(
         }
     }
 
-    let incomplete = match last {
-        None => true,
-        Some(last) => {
-            ends.iter()
-                .any(|(log, end)| log.is_torn_at(*end, last.wrapping_add(1)))
-                || new_logs.iter().any(|log| log.has_entry_after(last))
-        }
-    };
+    let incomplete = has_unusable_log
+        || has_unreadable_log
+        || match last {
+            None => true,
+            Some(last) => {
+                ends.iter()
+                    .any(|(log, end)| log.is_torn_at(*end, last.wrapping_add(1)))
+                    || new_logs.iter().any(|log| log.has_entry_after(last))
+            }
+        };
     if let Some(last) = last {
         data[4..8].copy_from_slice(&last.to_le_bytes());
         data[8..12].copy_from_slice(&last.to_le_bytes());
@@ -307,6 +317,85 @@ mod tests {
             let recovered = recover_files(&files(shape)).unwrap();
             assert_eq!(recovered.stale, Some(reason), "{shape:?}");
         }
+    }
+
+    /// 設計書 §3.8 の「片方のログだけを使えない場合」のうち、警告するもの。
+    #[test]
+    fn one_unusable_log_is_reported_even_if_the_other_is_applied() {
+        type Damage = fn(Vec<u8>) -> Option<Vec<u8>>;
+        let damages: [(&str, Damage); 6] = [
+            ("ファイルがない", |_| None),
+            ("0 バイト", |_| Some(vec![])),
+            ("512 バイト未満", |log| {
+                Some(log[..HEADER_LEN - 1].to_vec())
+            }),
+            ("チェックサムの誤り", |mut log| {
+                log[100] ^= 1;
+                Some(log)
+            }),
+            ("種別が 6 以外", |mut log| {
+                log[28] = 1;
+                update_checksum(&mut log);
+                Some(log)
+            }),
+            (
+                "先頭は正しいがエントリを読めない",
+                |mut log| {
+                    log[HEADER_LEN..].fill(0);
+                    Some(log)
+                },
+            ),
+        ];
+        for (name, damage) in damages {
+            for is_log1 in [true, false] {
+                let mut files = files(LogShape::SplitAcrossTwo);
+                let log = if is_log1 {
+                    &mut files.log1
+                } else {
+                    &mut files.log2
+                };
+                *log = damage(log.take().unwrap());
+                let recovered = recover_files(&files).unwrap();
+                let case = format!("{name}、LOG1 が使えない: {is_log1}");
+                assert_eq!(recovered.stale, Some(StaleReason::LogsIncomplete), "{case}");
+                // 番号の小さい LOG2 が読めないときは、続きも適用しない。
+                let stops = name.starts_with("先頭は正しい") && !is_log1;
+                assert_eq!(recovered.applied, usize::from(!stops), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unusable_log_is_reported_after_the_base_block_is_recovered() {
+        for log1 in [None, Some(vec![]), Some(vec![0; 4096])] {
+            let mut files = files(LogShape::BadPrimaryChecksum);
+            files.log1 = log1;
+            let recovered = recover_files(&files).unwrap();
+            assert_eq!(recovered.stale, Some(StaleReason::LogsIncomplete));
+            assert_eq!(recovered.applied, 2);
+        }
+    }
+
+    /// 番号がつながらず、適用の対象にならなかったログも調べる。
+    #[test]
+    fn an_unreadable_log_beyond_a_gap_is_reported() {
+        let mut files = files(LogShape::Gap);
+        files.log2.as_mut().unwrap().truncate(HEADER_LEN);
+        let recovered = recover_files(&files).unwrap();
+        assert_eq!(recovered.applied, 1);
+        assert_eq!(recovered.stale, Some(StaleReason::LogsIncomplete));
+    }
+
+    /// Windows も適用しないログ。後ろに新しい番号のエントリが続いていても同じ。
+    #[test]
+    fn a_log_older_than_the_primary_file_is_not_reported() {
+        let mut files = files(LogShape::WithOldEntries);
+        let log1 = files.log1.clone().unwrap();
+        let first = Entry::parse(&log1[HEADER_LEN..], &mut 0).unwrap();
+        let old = files.log2.as_mut().unwrap();
+        old.extend(&log1[HEADER_LEN..HEADER_LEN + first.size]);
+        let recovered = recover_files(&files).unwrap();
+        assert_eq!((recovered.applied, recovered.stale), (2, None));
     }
 
     #[test]

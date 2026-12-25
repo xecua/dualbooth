@@ -389,6 +389,7 @@ mod tests {
         );
         fs::write(dir.path().join("copy"), &files.primary).unwrap();
         fs::write(dir.path().join("COPY.log1"), files.log1.unwrap()).unwrap();
+        fs::write(dir.path().join("Copy.LOG2"), files.log2.unwrap()).unwrap();
         let loaded = load(&Source::SystemHive(dir.path().join("copy"))).unwrap();
         assert_eq!(loaded.stale, []);
         assert!(loaded.applied_log_entries >= 2);

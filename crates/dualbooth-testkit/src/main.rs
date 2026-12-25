@@ -106,6 +106,11 @@ fn create(dir: &Path) {
         let files = dirty_hive(&FakeRegistry::dual(), &FakeRegistry::typical(), shape);
         files.write_to(&input.join(format!("{name}.hiv")));
     }
+    // LOG1 を写し忘れた状態。
+    let (before, after) = (FakeRegistry::dual(), FakeRegistry::typical());
+    let mut files = dirty_hive(&before, &after, LogShape::SplitAcrossTwo);
+    files.log1 = None;
+    files.write_to(&input.join("logs-log2only.hiv"));
     let typical = clean(&FakeRegistry::typical());
     windows_drive(&input.join("drive"), &typical, false, None);
     windows_drive(&input.join("hibernated"), &typical, true, Some(b"hibr"));
