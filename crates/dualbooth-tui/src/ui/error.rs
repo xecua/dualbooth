@@ -95,7 +95,7 @@ fn partial_results(app: &App, error: &ErrorState, w: &mut Writer) {
     w.heading(w.text(TextId::PartialResults));
     for id in &error.received {
         if let Some(written) = app.outcome.devices.get(id) {
-            result::device(*id, written, w);
+            result::device(&app.outcome, *id, written, w);
         }
     }
 }

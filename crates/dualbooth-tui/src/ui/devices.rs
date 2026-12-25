@@ -155,7 +155,7 @@ fn detail(app: &App, mut w: Writer, id: DeviceId, device: &Device) -> Vec<Line<'
         let line = format::label_value(lang, TextId::LinuxName, &linux_name);
         w.styled(0, &line, Style::new());
     }
-    if app.outcome.devices.get(&id).is_some_and(|o| o.is_written()) {
+    if app.outcome.successes.contains_key(&id) {
         w.paragraph(TextId::AlreadyWritten);
     }
     for problem in format::problems(lang, device) {

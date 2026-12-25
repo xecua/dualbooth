@@ -227,7 +227,27 @@ pub(crate) struct Written {
     pub name: Option<String>,
     pub source: Option<Source>,
     pub result: DeviceResult,
+}
+
+/// 最後に成功した書き込み。その後の書き込みに失敗しても、この設定が残っている。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Success {
+    pub result: DeviceResult,
     pub services: Option<ServicesResult>,
+}
+
+impl Success {
+    /// 自動では接続されないか。対応サービスの一覧がないと、待ち受けの対象にならない。
+    pub fn needs_first_connection(self) -> bool {
+        self.result == DeviceResult::Created || self.services != Some(ServicesResult::Kept)
+    }
+
+    pub fn has_dropped_services(self) -> bool {
+        matches!(
+            self.services,
+            Some(ServicesResult::DroppedInvalid | ServicesResult::DroppedKind)
+        )
+    }
 }
 
 /// 1 回の書き込みで置き換えたデバイスと、その前の設定への戻し方。
@@ -242,7 +262,10 @@ pub(crate) struct Undo {
 /// 書き込みと再起動の結果。続けて書き込んでも、別の場所を読み込んでも、前の結果に足していく。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Outcome {
+    /// 最後の結果。やり直す対象は、これで決める。
     pub devices: BTreeMap<DeviceId, Written>,
+    /// 今ある設定についての案内は、これで決める。
+    pub successes: BTreeMap<DeviceId, Success>,
     /// 書き込んだ順。
     pub undos: Vec<Undo>,
     /// このアプリが新しく登録したデバイス。その後のバックアップは、利用者の元の設定ではない。
@@ -271,6 +294,13 @@ impl Outcome {
 
     pub fn written_count(&self) -> usize {
         self.devices.values().filter(|w| w.is_written()).count()
+    }
+
+    /// 最後の書き込みはできなかったが、前に書いた設定が残っている台数。
+    pub fn still_written_count(&self) -> usize {
+        let unwritten = self.unwritten();
+        let has_success = |(id, _): &&(DeviceId, _)| self.successes.contains_key(id);
+        unwritten.iter().filter(has_success).count()
     }
 
     /// 日時のディレクトリの記録。まだなければ足す。
@@ -1029,7 +1059,14 @@ impl App {
     }
 
     fn fail_run(&mut self, failure: Failure) {
-        if let Some(run) = self.run.take() {
+        if let Some(mut run) = self.run.take() {
+            if let Request::Write { devices, .. } = &mut run.request {
+                // 途中で終わるまでに書けたデバイスは、置き換えとして送り直す。
+                for device in devices {
+                    let id = (device.adapter, device.address);
+                    device.replace |= self.known_paired.contains(&id);
+                }
+            }
             self.fail(failure, run.back, RetryAction::Run(run.request));
             if let Some(error) = &mut self.error {
                 error.received = run.received;
@@ -1056,9 +1093,10 @@ impl App {
             name,
             source,
             result,
-            services,
         };
         if written.is_written() {
+            let success = Success { result, services };
+            self.outcome.successes.insert(id, success);
             self.known_paired.insert(id);
             self.outcome.needs_restart = true;
         }
@@ -1830,6 +1868,43 @@ mod tests {
         press(&mut app, &[Esc, Esc, KeyCode::Char('r')]);
         assert_eq!(app.screen(), ScreenId::Result);
         assert_eq!(app.buttons(), [Button::Back, Button::RestartNow]);
+    }
+
+    #[test]
+    fn retrying_after_a_sudden_end_replaces_what_was_written() {
+        // 1 番は新規、2 番は置き換え。1 番だけ書けたと分かった後に終わった。
+        let (mut app, _) = writing();
+        let stage = HelperEvent::Stage {
+            name: StageName::Writing,
+        };
+        let created = device_event(1, DeviceResult::Created);
+        helper(&mut app, vec![READY, stage, created]);
+        app.update(exited(Some(137), true, false));
+        let effects = press(&mut app, &[Enter]);
+        let replaces = |effects: &[Effect]| match effects {
+            [
+                Effect::RunHelper {
+                    request: Request::Write { devices, .. },
+                    ..
+                },
+            ] => devices.iter().map(|d| d.replace).collect::<Vec<_>>(),
+            _ => panic!("{effects:?}"),
+        };
+        assert_eq!(replaces(&effects), [true, true]);
+        // 認証を取り消してからやり直しても、同じ要求を送る。
+        app.update(exited(Some(126), false, false));
+        assert_eq!(press(&mut app, &[Enter]), effects);
+    }
+
+    #[test]
+    fn a_device_not_known_to_be_written_is_retried_as_it_was() {
+        let (mut app, first) = writing();
+        let stage = HelperEvent::Stage {
+            name: StageName::Writing,
+        };
+        helper(&mut app, vec![READY, stage]);
+        app.update(exited(Some(137), true, false));
+        assert_eq!(press(&mut app, &[Enter]), first);
     }
 
     #[test]

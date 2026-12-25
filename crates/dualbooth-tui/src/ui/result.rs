@@ -2,7 +2,7 @@
 
 use dualbooth_core::Source;
 use dualbooth_core::protocol::{
-    DeviceResult, PowerResult, ReconnectResult, Request, ServiceResult, ServicesResult, StageName,
+    DeviceResult, PowerResult, ReconnectResult, Request, ServiceResult, StageName,
 };
 use ratatui::style::Style;
 
@@ -93,7 +93,7 @@ fn devices(outcome: &Outcome, w: &mut Writer) {
         }
         for (&id, written) in &outcome.devices {
             if written.source == *source {
-                device(id, written, w);
+                device(outcome, id, written, w);
             }
         }
     }
@@ -102,7 +102,8 @@ fn devices(outcome: &Outcome, w: &mut Writer) {
 fn summary(outcome: &Outcome, w: &mut Writer) {
     let written = outcome.written_count();
     let unwritten = outcome.devices.len() - written;
-    let count = |label, n| format::label_value(w.lang, label, &format::device_count(w.lang, n));
+    let lang = w.lang;
+    let count = |label, n| format::label_value(lang, label, &format::device_count(lang, n));
     let written_line = count(TextId::SummaryWritten, written);
     let unwritten_line = count(TextId::SummaryNotWritten, unwritten);
     if written > 0 {
@@ -110,6 +111,11 @@ fn summary(outcome: &Outcome, w: &mut Writer) {
     }
     if unwritten > 0 {
         w.warning(&unwritten_line);
+    }
+    let still_written = outcome.still_written_count();
+    if still_written > 0 {
+        let line = count(TextId::SummaryStillWritten, still_written);
+        w.styled(2, &line, Style::new());
     }
     let already_exists = |(_, r): &(DeviceId, DeviceResult)| *r == DeviceResult::AlreadyExists;
     if outcome.unwritten().iter().any(already_exists) {
@@ -184,15 +190,6 @@ pub(super) fn manual_restart(app: &App, w: &mut Writer) {
     }
 }
 
-/// 自動では接続されないデバイスか。対応サービスの一覧がないと、待ち受けの対象にならない。
-fn needs_first_connection(written: &Written) -> bool {
-    match written.result {
-        DeviceResult::Created => true,
-        DeviceResult::Replaced => written.services != Some(ServicesResult::Kept),
-        DeviceResult::AlreadyExists | DeviceResult::Failed => false,
-    }
-}
-
 fn first_connection(app: &App, w: &mut Writer) {
     let is_connected = |id: &DeviceId| {
         let connected = (id.1, ReconnectResult::Connected);
@@ -200,9 +197,9 @@ fn first_connection(app: &App, w: &mut Writer) {
     };
     let targets: Vec<&DeviceId> = app
         .outcome
-        .devices
+        .successes
         .iter()
-        .filter(|(id, written)| needs_first_connection(written) && !is_connected(id))
+        .filter(|(id, success)| success.needs_first_connection() && !is_connected(id))
         .map(|(id, _)| id)
         .collect();
     if targets.is_empty() {
@@ -259,7 +256,7 @@ pub(super) fn undo(app: &App, w: &mut Writer) {
 }
 
 /// 1 台の結果。
-pub(super) fn device(id: DeviceId, written: &Written, w: &mut Writer) {
+pub(super) fn device(outcome: &Outcome, id: DeviceId, written: &Written, w: &mut Writer) {
     let line = format::named_device(w.lang, written.name.as_deref(), id.1);
     w.hanging("- ", &line, w.theme.heading());
     match written.result {
@@ -270,10 +267,13 @@ pub(super) fn device(id: DeviceId, written: &Written, w: &mut Writer) {
             w.hanging("  ! ", w.text(TextId::ResultFailed), w.theme.error());
         }
     }
-    if matches!(
-        written.services,
-        Some(ServicesResult::DroppedInvalid | ServicesResult::DroppedKind)
-    ) {
+    let Some(success) = outcome.successes.get(&id) else {
+        return;
+    };
+    if !written.is_written() {
+        w.styled(2, w.text(TextId::ResultStillWritten), Style::new());
+    }
+    if success.has_dropped_services() {
         w.warning_at(2, w.text(TextId::ServicesNotKept));
     }
 }

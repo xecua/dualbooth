@@ -358,6 +358,89 @@ mod tests {
         }
     }
 
+    /// 固定の部分も含む、画面の全行。
+    fn screen(app: &App) -> String {
+        let page = build(app, 80);
+        let theme = Theme {
+            color: app.config.color,
+        };
+        let rows = page.rows(app.config.lang, theme, 80, &page.layout(200));
+        rows.iter().map(|l| l.to_string() + "\n").collect()
+    }
+
+    /// 1 台を選んで書き込むだけの実行を 2 回行い、結果を順に `first`、`second` とする。
+    fn written_twice(lang: Lang, first: HelperEvent, second: DeviceResult) -> App {
+        let mut app = app(lang, (80, 24));
+        press(&mut app, &[Enter, Enter]);
+        app.update(Event::Loaded(Ok(loaded())));
+        press(&mut app, &[Right, Enter, Char(' ')]);
+        let second = HelperEvent::Device {
+            adapter: ADAPTER,
+            address: BdAddr::new([0xc0, 0xff, 0xee, 0, 0, 1]),
+            result: second,
+            backup: None,
+            services: None,
+        };
+        for result in [first, second] {
+            press(&mut app, &[Enter, Right, Right, Enter]);
+            let skipped = HelperEvent::Service {
+                result: ServiceResult::Skipped,
+                retry_scheduled: None,
+            };
+            let ready = HelperEvent::Ready { version: VERSION };
+            for event in [ready, result, skipped, HelperEvent::Done] {
+                app.update(Event::Helper(event));
+            }
+            app.update(Event::HelperExited {
+                code: Some(0),
+                ready_seen: true,
+                done_seen: true,
+            });
+            assert_eq!(app.screen(), ScreenId::Result);
+            check(&app, (80, 24));
+            press(&mut app, &[Esc]);
+        }
+        app
+    }
+
+    #[test]
+    fn a_later_failure_does_not_hide_the_earlier_success() {
+        let address = BdAddr::new([0xc0, 0xff, 0xee, 0, 0, 1]);
+        let created = HelperEvent::Device {
+            adapter: ADAPTER,
+            address,
+            result: DeviceResult::Created,
+            backup: None,
+            services: None,
+        };
+        let replaced = replaced(address, "20261224T090000Z");
+        for lang in [Lang::Ja, Lang::En] {
+            for first in [&created, &replaced] {
+                for second in [DeviceResult::Failed, DeviceResult::AlreadyExists] {
+                    let mut app = written_twice(lang, first.clone(), second);
+                    let has = |shown: &str, id| shown.contains(text(lang, id));
+                    assert!(has(&screen(&app), TextId::AlreadyWritten), "一覧の詳細");
+                    press(&mut app, &[Char('r')]);
+                    let shown = screen(&app);
+                    assert!(has(&shown, TextId::HeadingFirstConnect));
+                    assert!(shown.contains(&format!("bluetoothctl connect {address}")));
+                    assert!(has(&shown, TextId::SummaryNotWritten));
+                    assert!(has(&shown, TextId::Retry));
+                    let was_dropped = *first == replaced;
+                    assert_eq!(has(&shown, TextId::ServicesNotKept), was_dropped);
+                    assert!(has(&shown, TextId::SummaryStillWritten));
+                    assert!(has(&shown, TextId::ResultStillWritten));
+                    if second == DeviceResult::Failed {
+                        assert!(has(&shown, TextId::ResultFailed));
+                    }
+                }
+            }
+        }
+        for (lang, original) in [(Lang::Ja, "元の設定"), (Lang::En, "old settings")] {
+            assert!(!text(lang, TextId::ResultFailed).contains(original));
+        }
+    }
+
     #[test]
     fn a_sudden_end_shows_how_to_undo() {
         for lang in [Lang::Ja, Lang::En] {

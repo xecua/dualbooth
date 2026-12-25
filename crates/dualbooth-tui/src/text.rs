@@ -208,7 +208,9 @@ texts! {
     ResultCreated: "新しく登録しました", "Registered";
     ResultReplaced: "置き換えました", "Replaced";
     ResultAlreadyExists: "既に登録があるため、書き込んでいません", "Not written because it is already paired";
-    ResultFailed: "書き込めませんでした。元の設定のままです", "Could not be written. The old settings are unchanged";
+    ResultFailed: "書き込めませんでした。今の設定は変わっていません", "Could not be written. The current settings are unchanged";
+    ResultStillWritten: "前にこのアプリで書いた設定が残っています。", "The settings written earlier by this app are still in place.";
+    SummaryStillWritten: "そのうち、前にこのアプリで書いた設定が残っているもの", "Settings written earlier by this app still in place";
     ResultRetryExists: "既に登録があったデバイスは、「やり直す」から置き換えとして確認し直せます。", "Devices that were already paired can be reviewed as replacements with \"Try again\".";
     BackupAt: "元の設定のバックアップ:", "Backup of the old settings:";
     BackupOfWritten: "このアプリで新しく登録した設定のバックアップ:", "Backup of the settings first registered by this app:";
