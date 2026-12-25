@@ -501,15 +501,21 @@ fn restore_script_retries_the_start_three_times() {
 }
 
 /// 名前に空白と引用符を含む sandbox を、`Sandbox` の一時ディレクトリの中に手で作る。
-fn manual_sandbox(root: &Path) {
+///
+/// 偽物を `fs::write` で作ると、書き込み用に開いた fd が並行するテストの fork に引き継がれ、
+/// 「Text file busy」で起動できないことがある。別のプロセスが書く `Sandbox::script` で作って移す。
+fn manual_sandbox(parent: &Sandbox, root: &Path) {
     fs::create_dir(root).unwrap();
     fs::create_dir(root.join("bluetooth")).unwrap();
     chmod(&root.join("bluetooth"), 0o700);
     fs::write(root.join("time-scale"), "0.01").unwrap();
-    for (name, code) in [("systemctl", 0), ("systemd-run", 0), ("busctl", 1)] {
-        let path = root.join(name);
-        fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
-        chmod(&path, 0o700);
+    for (name, body) in [
+        ("systemctl", "exit 0"),
+        ("systemd-run", "exit 0"),
+        ("busctl", "exit 1"),
+    ] {
+        parent.script(name, body);
+        fs::rename(parent.path().join(name), root.join(name)).unwrap();
     }
 }
 
@@ -518,7 +524,7 @@ fn manual_sandbox(root: &Path) {
 fn restore_script_quotes_spaces_and_apostrophes() {
     let parent = Sandbox::new();
     let root = parent.path().join("it's a 'test'");
-    manual_sandbox(&root);
+    manual_sandbox(&parent, &root);
     let info = info_path(&root, ADAPTER, LE);
     let device = info.parent().unwrap();
     fs::create_dir_all(device).unwrap();
