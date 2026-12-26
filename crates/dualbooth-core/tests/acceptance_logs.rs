@@ -167,10 +167,11 @@ fn update_checksum(log: &mut [u8]) {
 
 type Damage = fn(Vec<u8>) -> Option<Vec<u8>>;
 
+const HEADER_ONLY: &str = "先頭だけ正しく、エントリがない";
+
 /// 設計書 §3.8「片方のログだけを使えない場合」のうち、警告する行。
-const DAMAGES: [(&str, Damage); 6] = [
+const DAMAGES: [(&str, Damage); 5] = [
     ("ファイルがない", |_| None),
-    ("0 バイト", |_| Some(Vec::new())),
     ("512 バイト未満", |log| Some(log[..511].to_vec())),
     ("先頭のチェックサムの誤り", |mut log| {
         log[100] ^= 0xff;
@@ -181,10 +182,11 @@ const DAMAGES: [(&str, Damage); 6] = [
         update_checksum(&mut log);
         Some(log)
     }),
-    ("先頭だけ正しく、エントリがない", |log| {
-        Some(log[..512].to_vec())
-    }),
+    (HEADER_ONLY, |log| Some(log[..512].to_vec())),
 ];
+
+/// 0 バイト。それだけなら、未使用のログとみなして警告しない（仮定 10）。
+const EMPTIED: (&str, Damage) = ("0 バイト", |_| Some(Vec::new()));
 
 /// `LOG1` か `LOG2` の一方だけに `damage` を加える。
 fn damaged(shape: LogShape, is_log1: bool, damage: Damage) -> HiveFiles {
@@ -198,16 +200,71 @@ fn damaged(shape: LogShape, is_log1: bool, damage: Damage) -> HiveFiles {
     files
 }
 
+fn log_name(is_log1: bool) -> &'static str {
+    if is_log1 { "LOG1" } else { "LOG2" }
+}
+
 // T-1015
 #[test]
 fn one_unusable_log_is_reported_even_if_the_other_is_applied() {
     for (name, damage) in DAMAGES {
         for is_log1 in [true, false] {
             let files = damaged(LogShape::SplitAcrossTwo, is_log1, damage);
-            let label = format!("{}: {name}", if is_log1 { "LOG1" } else { "LOG2" });
+            let label = format!("{}: {name}", log_name(is_log1));
             check_files(&files, &["LogsIncomplete"], None, &label);
         }
     }
+}
+
+// T-1019: 正常な Windows でも片方が 0 バイトのことがある
+#[test]
+fn one_empty_log_alone_is_not_reported() {
+    for is_log1 in [true, false] {
+        let files = damaged(LogShape::SplitAcrossTwo, is_log1, EMPTIED.1);
+        check_files(&files, &[], None, log_name(is_log1));
+    }
+    // 変更が残ったほうのログにすべてあれば、最新の内容が読める
+    let files = damaged(LogShape::OneLog, false, EMPTIED.1);
+    check_files(&files, &[], Some(true), "変更は LOG1 だけ");
+}
+
+// T-1020: もう片方に別の問題があれば、その理由で警告する
+#[test]
+fn an_empty_log_does_not_hide_a_problem_of_the_other() {
+    let torn = damaged(LogShape::TornLastEntry, false, EMPTIED.1);
+    check_files(&torn, &["LogsIncomplete"], None, "LOG1 が書きかけ");
+
+    for (name, damage) in DAMAGES {
+        for is_log1 in [true, false] {
+            let mut files = damaged(LogShape::SplitAcrossTwo, is_log1, damage);
+            if is_log1 {
+                files.log2 = Some(Vec::new());
+            } else {
+                files.log1 = Some(Vec::new());
+            }
+            // 「ない」と「0 バイト」の組み合わせでは、補う記録が 1 つもない
+            let expected = if name == "ファイルがない" {
+                "LogsMissing"
+            } else {
+                "LogsIncomplete"
+            };
+            // 種別 1 は旧形式のログでもある
+            if name == "種別が 6 以外" {
+                continue;
+            }
+            let label = format!("{}: {name}、もう片方は 0 バイト", log_name(is_log1));
+            check_files(&files, &[expected], Some(false), &label);
+        }
+    }
+
+    // 残ったログが適用済みのものだけで、1 つも適用できない
+    let flushed = damaged(LogShape::OneLog, true, EMPTIED.1);
+    check_files(
+        &flushed,
+        &["LogsIncomplete"],
+        Some(false),
+        "適用できるエントリがない",
+    );
 }
 
 // T-1016
@@ -239,16 +296,17 @@ fn primary_number(log: Option<&Vec<u8>>) -> u32 {
     u32::from_le_bytes(log[4..8].try_into().unwrap())
 }
 
-// T-1017: 主ファイルの先頭が壊れているときは、番号の大きいログだけを使う（設計書 §3.10 の手順 4）
+// T-1017: 主ファイルの先頭が壊れているときは、番号の大きいログだけを使う（設計書 §3.10 の手順 4）。
+// 残ったログが最新か確かめられないので、片方が 0 バイトのときも警告する
 #[test]
 fn an_unusable_log_is_not_silent_after_recovering_the_base_block() {
-    for (name, damage) in DAMAGES {
+    for (name, damage) in DAMAGES.into_iter().chain([EMPTIED]) {
         for is_log1 in [true, false] {
             let intact = damaged(LogShape::BadPrimaryChecksum, is_log1, Some);
             let is_log1_used =
                 primary_number(intact.log1.as_ref()) > primary_number(intact.log2.as_ref());
             // 使わないほうのログは、先頭が正しければエントリを調べない（手順 6）
-            if name == "先頭だけ正しく、エントリがない" && is_log1 != is_log1_used {
+            if name == HEADER_ONLY && is_log1 != is_log1_used {
                 continue;
             }
             let files = damaged(LogShape::BadPrimaryChecksum, is_log1, damage);
@@ -280,6 +338,8 @@ fn unusable_logs_do_not_matter_when_the_hive_is_clean() {
         (logs.log1.clone(), logs.log2.clone()),
         (None, logs.log2.clone()),
         (logs.log1.clone(), Some(Vec::new())),
+        // 実機の Windows で見られた形
+        (Some(Vec::new()), logs.log2.clone()),
         (Some(vec![0x5a; 4096]), None),
     ] {
         let files = HiveFiles {
