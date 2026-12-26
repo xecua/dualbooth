@@ -58,12 +58,18 @@ fn load_untouched(dir: &Path, source: &Source) -> Loaded {
 #[track_caller]
 fn check(shape: LogShape, expected: &[&str], applied: Option<bool>) {
     let files = dirty_hive(&before(), &FakeRegistry::typical(), shape);
+    check_files(&files, expected, applied, "");
+}
+
+/// ファイル指定と C ドライブの両方で読み、警告を確かめる。
+#[track_caller]
+fn check_files(files: &HiveFiles, expected: &[&str], applied: Option<bool>, label: &str) {
     for drive in [false, true] {
         let dir = Sandbox::new();
         let input = dir.path().join("input");
         fs::create_dir(&input).unwrap();
         let source = if drive {
-            windows_drive(&input, &files, false, None);
+            windows_drive(&input, files, false, None);
             Source::WindowsDrive(input.clone())
         } else {
             let path = input.join("SYSTEM");
@@ -71,7 +77,12 @@ fn check(shape: LogShape, expected: &[&str], applied: Option<bool>) {
             Source::SystemHive(path)
         };
         let loaded = load_untouched(&input, &source);
-        assert_eq!(stale_names(&loaded), expected);
+        assert_eq!(
+            stale_names(&loaded),
+            expected,
+            "{label}（C ドライブ: {drive}）"
+        );
+        assert!(!rows(&loaded).is_empty(), "警告しても一覧は読める");
         if let Some(applied) = applied {
             assert_eq!(loaded.applied_log_entries > 0, applied);
             assert_eq!(lists(&loaded, &new_device()), applied);
@@ -79,7 +90,7 @@ fn check(shape: LogShape, expected: &[&str], applied: Option<bool>) {
     }
 }
 
-// T-1001
+// T-1001: 変更は LOG1 にだけある。LOG2 は正しい形式で、適用済みのエントリだけを持つ
 #[test]
 fn one_log_is_applied() {
     check(LogShape::OneLog, &[], Some(true));
@@ -139,6 +150,145 @@ fn log_files_are_found_regardless_of_letter_case() {
     let loaded = load_ok(&Source::SystemHive(path));
     assert!(stale_names(&loaded).is_empty());
     assert!(lists(&loaded, &new_device()));
+}
+
+/// 先頭 512 バイトのチェックサム（最初の 508 バイトを 4 バイトずつ XOR したもの）を付け直す。
+fn update_checksum(log: &mut [u8]) {
+    let sum = log[..508].chunks(4).fold(0, |sum, word| {
+        sum ^ u32::from_le_bytes(word.try_into().unwrap())
+    });
+    let sum = match sum {
+        0 => 1,
+        u32::MAX => u32::MAX - 1,
+        sum => sum,
+    };
+    log[508..512].copy_from_slice(&sum.to_le_bytes());
+}
+
+type Damage = fn(Vec<u8>) -> Option<Vec<u8>>;
+
+/// 設計書 §3.8「片方のログだけを使えない場合」のうち、警告する行。
+const DAMAGES: [(&str, Damage); 6] = [
+    ("ファイルがない", |_| None),
+    ("0 バイト", |_| Some(Vec::new())),
+    ("512 バイト未満", |log| Some(log[..511].to_vec())),
+    ("先頭のチェックサムの誤り", |mut log| {
+        log[100] ^= 0xff;
+        Some(log)
+    }),
+    ("種別が 6 以外", |mut log| {
+        log[28..32].copy_from_slice(&1u32.to_le_bytes());
+        update_checksum(&mut log);
+        Some(log)
+    }),
+    ("先頭だけ正しく、エントリがない", |log| {
+        Some(log[..512].to_vec())
+    }),
+];
+
+/// `LOG1` か `LOG2` の一方だけに `damage` を加える。
+fn damaged(shape: LogShape, is_log1: bool, damage: Damage) -> HiveFiles {
+    let mut files = dirty_hive(&before(), &FakeRegistry::typical(), shape);
+    let log = if is_log1 {
+        &mut files.log1
+    } else {
+        &mut files.log2
+    };
+    *log = damage(log.take().expect("両方のログがある形を使う"));
+    files
+}
+
+// T-1015
+#[test]
+fn one_unusable_log_is_reported_even_if_the_other_is_applied() {
+    for (name, damage) in DAMAGES {
+        for is_log1 in [true, false] {
+            let files = damaged(LogShape::SplitAcrossTwo, is_log1, damage);
+            let label = format!("{}: {name}", if is_log1 { "LOG1" } else { "LOG2" });
+            check_files(&files, &["LogsIncomplete"], None, &label);
+        }
+    }
+}
+
+// T-1016
+#[test]
+fn two_unusable_logs_are_reported_as_missing_only_when_absent_or_empty() {
+    let absent = || None;
+    let empty = || Some(Vec::new());
+    let broken = || Some(vec![0x5a; 4096]);
+    let primary = dirty_hive(&before(), &FakeRegistry::typical(), LogShape::Missing).primary;
+    for (log1, log2, expected) in [
+        (absent(), empty(), "LogsMissing"),
+        (empty(), absent(), "LogsMissing"),
+        (absent(), broken(), "LogsIncomplete"),
+        (broken(), empty(), "LogsIncomplete"),
+        (broken(), broken(), "LogsIncomplete"),
+    ] {
+        let files = HiveFiles {
+            primary: primary.clone(),
+            log1,
+            log2,
+        };
+        check_files(&files, &[expected], Some(false), expected);
+    }
+}
+
+/// 先頭にある、最初のエントリの番号（primary）。
+fn primary_number(log: Option<&Vec<u8>>) -> u32 {
+    let log = log.expect("両方のログがある形を使う");
+    u32::from_le_bytes(log[4..8].try_into().unwrap())
+}
+
+// T-1017: 主ファイルの先頭が壊れているときは、番号の大きいログだけを使う（設計書 §3.10 の手順 4）
+#[test]
+fn an_unusable_log_is_not_silent_after_recovering_the_base_block() {
+    for (name, damage) in DAMAGES {
+        for is_log1 in [true, false] {
+            let intact = damaged(LogShape::BadPrimaryChecksum, is_log1, Some);
+            let is_log1_used =
+                primary_number(intact.log1.as_ref()) > primary_number(intact.log2.as_ref());
+            // 使わないほうのログは、先頭が正しければエントリを調べない（手順 6）
+            if name == "先頭だけ正しく、エントリがない" && is_log1 != is_log1_used {
+                continue;
+            }
+            let files = damaged(LogShape::BadPrimaryChecksum, is_log1, damage);
+            let dir = Sandbox::new();
+            let path = dir.path().join("SYSTEM");
+            files.write_to(&path);
+            // 残ったログで復元できるかは、どちらが新しいかによる
+            match load(&Source::SystemHive(path)) {
+                Ok(loaded) => assert_eq!(
+                    stale_names(&loaded),
+                    ["LogsIncomplete"],
+                    "{name}（LOG1: {is_log1}）"
+                ),
+                Err(error) => assert_eq!(error_name(&error), "Corrupt"),
+            }
+        }
+    }
+}
+
+// T-1018
+#[test]
+fn unusable_logs_do_not_matter_when_the_hive_is_clean() {
+    let logs = dirty_hive(
+        &before(),
+        &FakeRegistry::typical(),
+        LogShape::SplitAcrossTwo,
+    );
+    for (log1, log2) in [
+        (logs.log1.clone(), logs.log2.clone()),
+        (None, logs.log2.clone()),
+        (logs.log1.clone(), Some(Vec::new())),
+        (Some(vec![0x5a; 4096]), None),
+    ] {
+        let files = HiveFiles {
+            primary: FakeRegistry::typical().hive(),
+            log1,
+            log2,
+        };
+        check_files(&files, &[], None, "未反映でないハイブ");
+    }
 }
 
 fn clean() -> HiveFiles {
