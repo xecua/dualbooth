@@ -28,7 +28,8 @@ const POWER_GRACE: Duration = Duration::from_secs(5);
 const RECONNECT_GRACE: Duration = Duration::from_secs(5);
 const APPEAR_LIMIT: Duration = Duration::from_secs(10);
 const RECONNECT_ROUNDS: u32 = 3;
-const RECONNECT_PAUSE: Duration = Duration::from_secs(3);
+/// 失敗した後も、下位の接続は最長で約 4 秒残る。その間の状態では、つながったと言えない。
+const RECONNECT_PAUSE: Duration = Duration::from_secs(5);
 const RECONNECT_LIMIT: Duration = Duration::from_secs(120);
 
 /// 起動の予約に渡す、`systemd-run` の引数。最後に `systemctl` のパスと引数が続く。
@@ -292,6 +293,9 @@ pub fn reconnect(layout: &Layout, snapshot: &Snapshot, emit: &mut dyn FnMut(Help
         if round < RECONNECT_ROUNDS {
             clock.sleep(RECONNECT_PAUSE);
         }
+    }
+    if !pending.is_empty() {
+        clock.sleep(RECONNECT_PAUSE);
     }
     drop_connected(layout, &mut pending, &mut report);
     for device in pending {

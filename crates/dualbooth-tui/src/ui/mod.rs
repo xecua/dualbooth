@@ -541,6 +541,19 @@ mod tests {
         let unavailable = finished(ConnectState::Unavailable);
         let power_off = finished(ConnectState::PowerOff);
         let connected = finished(ConnectState::Ready);
+        let rejected = finished(ConnectState::KeyRejected);
+        let not_found = finished(ConnectState::NotFound);
+        let both = |app: &mut App| {
+            done(app);
+            connect(app, ConnectState::KeyRejected);
+            let device = app.connection_targets().last().unwrap();
+            app.update(Event::Connect {
+                session: 1,
+                device,
+                state: ConnectState::NotFound,
+            });
+            app.update(Event::ConnectFinished { session: 1 });
+        };
         let trying = |app: &mut App| {
             done(app);
             connect(app, ConnectState::Connecting);
@@ -560,7 +573,7 @@ mod tests {
             }
         };
         let restarted = ServiceResult::Restarted;
-        let cases: [(ServiceResult, Finish<'_>, &[TextId]); 9] = [
+        let cases: [(ServiceResult, Finish<'_>, &[TextId]); 12] = [
             (
                 ServiceResult::Skipped,
                 &done,
@@ -582,6 +595,21 @@ mod tests {
                 &[FirstConnectPowerOff, PowerNotRestored],
             ),
             (restarted, &connected, &[FirstConnectDone]),
+            (
+                restarted,
+                &rejected,
+                &[FirstConnectKeyRejected, KeyRejectedHelp],
+            ),
+            (restarted, &not_found, &[FirstConnectNotFound]),
+            (
+                restarted,
+                &both,
+                &[
+                    FirstConnectKeyRejected,
+                    KeyRejectedHelp,
+                    FirstConnectNotFound,
+                ],
+            ),
         ];
         let long = "とても長い名前 and long ".repeat(6);
         for lang in [Lang::Ja, Lang::En] {
@@ -592,6 +620,10 @@ mod tests {
                             for has_missing in [false, true] {
                                 // 行数の多いほうだけを確かめれば足りる。
                                 if count == 50 && !has_missing {
+                                    continue;
+                                }
+                                // 1 台では、2 つの状態は混ざらない。
+                                if count == 1 && expected.len() == 3 {
                                     continue;
                                 }
                                 let mut app = write_all(lang, count as u8, name);
@@ -684,6 +716,174 @@ mod tests {
         }
     }
 
+    /// 新規の全台に接続を試し終え、順に `states` になったところ。
+    fn tried(lang: Lang, systemd: bool, states: &[ConnectState]) -> App {
+        let mut app = write_all(lang, states.len() as u8, "Mouse");
+        app.env.systemd = systemd;
+        if systemd {
+            results(&mut app, 0, 0, ServiceResult::Restarted);
+            app.update(Event::Helper(HelperEvent::Done));
+        } else {
+            results(&mut app, 0, 0, ServiceResult::Skipped);
+            app.update(Event::Helper(HelperEvent::Done));
+            press(&mut app, &[Right, Enter]);
+        }
+        let targets: Vec<_> = app.connection_targets().collect();
+        for (device, &state) in targets.into_iter().zip(states) {
+            app.update(Event::Connect {
+                session: 1,
+                device,
+                state,
+            });
+        }
+        app.update(Event::ConnectFinished { session: 1 });
+        app
+    }
+
+    #[test]
+    fn what_cannot_be_solved_by_power_has_its_own_help() {
+        use ConnectState::{Failed, KeyRejected, NotFound};
+        use TextId::*;
+        for lang in [Lang::Ja, Lang::En] {
+            let cases: [(&[ConnectState], &[TextId], &[TextId]); 5] = [
+                (
+                    &[KeyRejected],
+                    &[FirstConnectKeyRejected, KeyRejectedHelp],
+                    &[FirstConnectPending, FirstConnectHelp, NotFoundHelp],
+                ),
+                (
+                    &[NotFound],
+                    &[FirstConnectNotFound],
+                    &[FirstConnectPending, NotFoundHelp, KeyRejectedHelp],
+                ),
+                (
+                    &[KeyRejected, NotFound],
+                    &[
+                        FirstConnectKeyRejected,
+                        KeyRejectedHelp,
+                        FirstConnectNotFound,
+                    ],
+                    &[FirstConnectPending, NotFoundHelp],
+                ),
+                (
+                    &[KeyRejected, Failed],
+                    &[FirstConnectPending, FirstConnectHelp, KeyRejectedHelp],
+                    &[FirstConnectKeyRejected, NotFoundHelp],
+                ),
+                (
+                    &[Failed, NotFound],
+                    &[FirstConnectPending, NotFoundHelp],
+                    &[FirstConnectNotFound, KeyRejectedHelp],
+                ),
+            ];
+            for (states, shown_ids, hidden) in cases {
+                let app = tried(lang, true, states);
+                check(&app, (80, 24));
+                let shown = squeeze(&screen(&app));
+                let count = |id| shown.matches(&squeeze(text(lang, id))).count();
+                for &id in shown_ids {
+                    assert_eq!(count(id), 1, "{id:?} {}", screen(&app));
+                }
+                for &id in hidden {
+                    assert_eq!(count(id), 0, "{id:?} {}", screen(&app));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_manual_restart_is_not_demanded_after_trying_to_connect() {
+        use ConnectState::{Connected, Failed, NotFound};
+        use TextId::*;
+        let command = "rc-service bluetooth restart";
+        for lang in [Lang::Ja, Lang::En] {
+            let has = |app: &App, id| squeeze(&screen(app)).contains(&squeeze(text(lang, id)));
+            let mut app = write_all(lang, 1, "Mouse");
+            app.env.systemd = false;
+            results(&mut app, 0, 0, ServiceResult::Skipped);
+            app.update(Event::Helper(HelperEvent::Done));
+            assert!(has(&app, ServiceSkipped) && has(&app, RestartManually));
+            assert!(!has(&app, RestartIfNotDone));
+
+            let app = tried(lang, false, &[Failed]);
+            check(&app, (80, 24));
+            assert!(has(&app, RestartIfNotDone) && has(&app, RestartManuallyOther));
+            assert!(!has(&app, ServiceSkipped) && !has(&app, RestartManually));
+            assert!(screen(&app).contains(command));
+
+            let app = tried(lang, false, &[NotFound]);
+            assert!(has(&app, FirstConnectNotFoundManual));
+            assert!(!has(&app, FirstConnectNotFound));
+
+            let app = tried(lang, false, &[Connected]);
+            check(&app, (80, 24));
+            assert!(has(&app, FirstConnectDone));
+            assert!(!has(&app, RestartIfNotDone) && !has(&app, ServiceSkipped));
+            assert!(!has(&app, ServiceNotNeeded) && !screen(&app).contains(command));
+        }
+    }
+
+    #[test]
+    fn a_device_that_did_not_return_comes_before_the_completion() {
+        for lang in [Lang::Ja, Lang::En] {
+            let mut app = write_all(lang, 1, "Mouse");
+            results(&mut app, 0, 0, ServiceResult::Restarted);
+            let target = app.connection_targets().next().unwrap();
+            let other = BdAddr::new([0x0a, 0x1b, 0x2c, 0, 9, 9]);
+            for (address, result) in [
+                (target.1, ReconnectResult::Connected),
+                (other, ReconnectResult::Trying),
+            ] {
+                app.update(Event::Helper(HelperEvent::Reconnect { address, result }));
+            }
+            let done = text(lang, TextId::FirstConnectDone);
+            assert!(!screen(&app).contains(done));
+            app.update(Event::Helper(HelperEvent::Reconnect {
+                address: other,
+                result: ReconnectResult::Failed,
+            }));
+            app.update(Event::Helper(HelperEvent::Done));
+            let body = check(&app, (80, 24));
+            let position = |s: &str| body.lines().position(|l| l == s);
+            let wake = position(&format!("! {}", text(lang, TextId::WakeDeviceHelp)));
+            assert!(wake.is_some() && wake < position(done), "{body}");
+        }
+    }
+
+    #[test]
+    fn waiting_in_line_is_shown_only_while_it_moves() {
+        for lang in [Lang::Ja, Lang::En] {
+            let row = |id| format!("- 00 Mouse: {}", text(lang, id));
+            let has = |app: &App, id| check(app, (80, 24)).lines().any(|l| l == row(id));
+            let mut app = write_all(lang, 1, "Mouse");
+            results(&mut app, 0, 0, ServiceResult::Restarted);
+            assert!(has(&app, TextId::ConnectWaiting), "補助コマンドの終了待ち");
+            app.update(Event::Helper(HelperEvent::Done));
+            assert!(has(&app, TextId::ConnectWaiting));
+            press(&mut app, &[Right, Enter]);
+            assert!(has(&app, TextId::ConnectNotYet), "やめた後");
+        }
+    }
+
+    #[test]
+    fn the_undo_heading_is_shown_only_for_several_commands() {
+        for lang in [Lang::Ja, Lang::En] {
+            for undos in [1, 2] {
+                let mut app = write_all(lang, 3, "Mouse");
+                results(&mut app, 0, undos, ServiceResult::Restarted);
+                let body = check(&app, (80, 24));
+                let lines: Vec<&str> = body.lines().collect();
+                let heading = text(lang, TextId::HeadingUndo);
+                assert_eq!(lines.contains(&heading), undos > 1, "{body}");
+                let backup = lines
+                    .iter()
+                    .position(|l| *l == text(lang, TextId::BackupAt))
+                    .unwrap();
+                assert_eq!(lines[backup - 1].is_empty(), undos == 1, "{body}");
+            }
+        }
+    }
+
     #[test]
     fn states_and_notices_fit_their_space() {
         use TextId::*;
@@ -692,6 +892,7 @@ mod tests {
         for lang in [Lang::Ja, Lang::En] {
             for id in [
                 ConnectWaiting,
+                ConnectNotYet,
                 Connecting,
                 Reconnected,
                 ConnectReady,

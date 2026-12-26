@@ -104,8 +104,10 @@ pub fn connect_devices(
         }
     }
     if is_cancelled() {
+        // 結果が確定したものは、繰り返しても変わらないので残す。
         for index in 0..devices.len() {
-            if !progress.devices[index].1.is_done() {
+            let state = progress.devices[index].1;
+            if matches!(state, ConnectState::Connecting | ConnectState::Failed) {
                 progress.set(index, ConnectState::Waiting);
             }
         }
@@ -536,5 +538,42 @@ esac"#
         });
         assert_eq!(states[..2], expect(&[(A, Connecting), (A, Connected)]));
         assert_eq!(states.last(), expect(&[(B, Waiting)]).last());
+    }
+
+    /// 結果が確定したものは、次に試すまで残す。
+    #[test]
+    fn stopping_keeps_results_that_would_not_be_repeated() {
+        const MISSING: &str = "0A:1B:2C:00:00:77";
+        let connects = |calls: &[String]| calls.iter().filter(|c| c.ends_with(" Connect")).count();
+
+        let rejected = "echo 'Call failed: br-connection-key-missing' >&2; exit 1";
+        let states = run_until(&scripted("false", rejected), &[A, MISSING], &|calls| {
+            let is_asking = calls.last().is_some_and(|c| !c.ends_with(" Connect"));
+            connects(calls) == 1 && is_asking
+        });
+        assert_eq!(
+            states,
+            expect(&[
+                (A, Connecting),
+                (A, KeyRejected),
+                (MISSING, Connecting),
+                (MISSING, Waiting),
+            ])
+        );
+
+        let states = run_until(&scripted("false", "exit 1"), &[MISSING, A], &|calls| {
+            connects(calls) == 2
+        });
+        assert_eq!(
+            states,
+            expect(&[
+                (MISSING, Connecting),
+                (MISSING, NotFound),
+                (A, Connecting),
+                (A, Failed),
+                (A, Connecting),
+                (A, Waiting),
+            ])
+        );
     }
 }

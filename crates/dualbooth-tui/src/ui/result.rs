@@ -8,7 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::page::{Page, Writer};
-use crate::app::{App, Button, DeviceId, NextStep, Outcome, Undo, Written};
+use crate::app::{App, Button, DeviceId, NextStep, Outcome, RestartNeed, Undo, Written};
 use crate::format;
 use crate::text::TextId;
 
@@ -135,10 +135,11 @@ fn reconnect_state(result: ReconnectResult) -> (TextId, Progress) {
     }
 }
 
-fn first_state(state: ConnectState) -> (TextId, Progress) {
+fn first_state(app: &App, id: DeviceId) -> (TextId, Progress) {
     use Progress::{Done, Trying, Unfinished};
-    match state {
-        ConnectState::Waiting => (TextId::ConnectWaiting, Unfinished),
+    match app.connect_state(id) {
+        ConnectState::Waiting if app.is_queue_moving() => (TextId::ConnectWaiting, Unfinished),
+        ConnectState::Waiting => (TextId::ConnectNotYet, Unfinished),
         ConnectState::Connecting => (TextId::Connecting, Trying),
         ConnectState::Connected => (TextId::Reconnected, Done),
         ConnectState::Ready => (TextId::ConnectReady, Done),
@@ -171,7 +172,7 @@ fn target_state(app: &App, id: DeviceId) -> (TextId, Progress) {
     is_before_start
         .then(|| reconnect_of(app, id.1))
         .flatten()
-        .unwrap_or_else(|| first_state(app.connect_state(id)))
+        .unwrap_or_else(|| first_state(app, id))
 }
 
 /// 使用中だったデバイスと最初の接続の対象を、まとめて並べたもの。
@@ -214,16 +215,20 @@ fn connections(app: &App, w: &mut Writer) {
         return;
     }
     w.styled(0, w.text(TextId::HeadingFirstConnect), w.theme.heading());
-    if let Some(step) = step {
+    if let Some(step) = step.filter(|&s| s != NextStep::Done) {
         next_step(app, step, w);
     }
     if is_settling {
         w.note(TextId::PowerChecking);
     }
     if connections.iter().any(|c| c.state == TextId::WakeDevice) {
-        w.styled(2, w.text(TextId::WakeDeviceHelp), Style::new());
+        w.warning(w.text(TextId::WakeDeviceHelp));
     }
-    // 再起動するまでは、何台あっても同じ「順番待ち」なので出さない。
+    // 読み飛ばされないよう、利用者がすることの後に出す。
+    if step == Some(NextStep::Done) {
+        w.styled(0, w.text(TextId::FirstConnectDone), w.theme.success());
+    }
+    // 再起動するまでは、何台あっても同じ状態なので出さない。
     if step == Some(NextStep::Restart) {
         return;
     }
@@ -266,20 +271,37 @@ fn next_step(app: &App, step: NextStep, w: &mut Writer) {
         NextStep::TurnPowerOn => vec![text(TextId::FirstConnectPowerOff)],
         NextStep::WaitForHelper => vec![text(TextId::FirstConnectSoon)],
         NextStep::TurnDevicesOn(id, left) => {
-            let name = format::short_name(lang, app.result_name(id));
-            let left = format::device_count(lang, left);
-            let now = format::fill(lang, TextId::FirstConnectNow, &[&name, &left]);
-            vec![text(TextId::FirstConnect), now]
+            let now = id.map(|id| {
+                let name = format::short_name(lang, app.result_name(id));
+                let left = format::device_count(lang, left);
+                format::fill(lang, TextId::FirstConnectNow, &[&name, &left])
+            });
+            [text(TextId::FirstConnect)]
+                .into_iter()
+                .chain(now)
+                .collect()
+        }
+        NextStep::WaitForHelperOnly => vec![text(TextId::FirstConnectWait)],
+        NextStep::Fix { key, adapter } => {
+            if key {
+                let ids = [TextId::FirstConnectKeyRejected, TextId::KeyRejectedHelp];
+                w.warning(&format::sentences(lang, &ids.map(text)));
+            }
+            if adapter {
+                w.warning(&text(if app.env.systemd {
+                    TextId::FirstConnectNotFound
+                } else {
+                    TextId::FirstConnectNotFoundManual
+                }));
+            }
+            return;
         }
         NextStep::ConnectManually => vec![text(TextId::FirstConnectManually)],
         NextStep::ConnectAgain => vec![
             text(TextId::FirstConnectPending),
             text(TextId::FirstConnectHelp),
         ],
-        NextStep::Done => {
-            w.styled(0, w.text(TextId::FirstConnectDone), w.theme.success());
-            return;
-        }
+        NextStep::Done => return,
     }
     .into_iter();
     if let Some(first) = lines.next() {
@@ -292,6 +314,16 @@ fn next_step(app: &App, step: NextStep, w: &mut Writer) {
 
 fn service(app: &App, w: &mut Writer) {
     let outcome = &app.outcome;
+    // systemd がなければ、接続を試した後は、手動で再起動したかもしれない。
+    match app.restart_need() {
+        RestartNeed::Unknown => {
+            w.paragraph(TextId::RestartIfNotDone);
+            restart_command(app, w);
+            return;
+        }
+        RestartNeed::NotNeeded if outcome.needs_restart => return,
+        RestartNeed::Needed | RestartNeed::NotNeeded => {}
+    }
     let result = outcome.service.map(|(result, _)| result);
     match result {
         None => w.warning(w.text(TextId::ServiceUnknown)),
@@ -348,8 +380,9 @@ fn devices(app: &App, w: &mut Writer) {
     }
     w.heading(w.text(TextId::HeadingWritten));
     let targets: Vec<DeviceId> = app.connection_targets().collect();
+    let step = app.next_step();
     // 再起動するまでは、どれも始まっていない。
-    let has_started = app.next_step() != Some(NextStep::Restart);
+    let has_started = step != Some(NextStep::Restart);
     let mut sources: Vec<&Option<Source>> = Vec::new();
     for written in outcome.devices.values() {
         if !sources.contains(&&written.source) {
@@ -371,20 +404,37 @@ fn devices(app: &App, w: &mut Writer) {
                     reconnect_of(app, id.1)
                 };
                 if let Some((state, progress)) = state {
-                    device_connection(id, state, progress, w);
+                    device_connection(id, state, progress, step, w);
                 }
             }
         }
     }
 }
 
-/// 書き込んだデバイスの接続の状態。アプリから接続できなければ、手動のコマンドも示す。
-fn device_connection(id: DeviceId, state: TextId, progress: Progress, w: &mut Writer) {
+/// 書き込んだデバイスの接続の状態。電源を入れても変わらないものには、対処も添える。
+fn device_connection(
+    id: DeviceId,
+    state: TextId,
+    progress: Progress,
+    step: Option<NextStep>,
+    w: &mut Writer,
+) {
     let line = format::label_value(w.lang, TextId::ConnectionLabel, w.text(state));
     w.styled(2, &line, state_style(progress, w));
-    if state == TextId::ConnectUnavailable {
-        w.styled(2, w.text(TextId::ConnectCommand), Style::new());
-        w.command(&format!("bluetoothctl connect {}", id.1));
+    // 同じ対処が「今すること」に出ていれば、繰り返さない。
+    let is_told = matches!(step, Some(NextStep::Fix { .. }));
+    match state {
+        TextId::ConnectKeyRejected if !is_told => {
+            w.styled(2, w.text(TextId::KeyRejectedHelp), Style::new());
+        }
+        TextId::ConnectNotFound if !is_told => {
+            w.styled(2, w.text(TextId::NotFoundHelp), Style::new());
+        }
+        TextId::ConnectUnavailable => {
+            w.styled(2, w.text(TextId::ConnectCommand), Style::new());
+            w.command(&format!("bluetoothctl connect {}", id.1));
+        }
+        _ => {}
     }
 }
 
@@ -407,6 +457,10 @@ fn reconnected(app: &App, w: &mut Writer) {
 
 pub(super) fn manual_restart(app: &App, w: &mut Writer) {
     w.paragraph(TextId::RestartManually);
+    restart_command(app, w);
+}
+
+fn restart_command(app: &App, w: &mut Writer) {
     let command = if app.env.systemd {
         "systemctl restart bluetooth"
     } else {
@@ -446,9 +500,12 @@ fn undo_details(app: &App, w: &mut Writer) {
     if app.outcome.undos.is_empty() {
         return;
     }
-    w.heading(w.text(TextId::HeadingUndo));
     if app.outcome.undos.len() > 1 {
+        w.heading(w.text(TextId::HeadingUndo));
         undo_commands(app, w);
+    } else {
+        // コマンドは先に出しているので、バックアップを手で戻す方法と読まれないよう、見出しを付けない。
+        w.blank();
     }
     backups(app, w);
 }

@@ -281,11 +281,20 @@ pub(crate) struct Connection {
     /// 始めるたびに増やす。前の接続の、遅れて届く経過と区別する。
     session: u32,
     pub is_running: bool,
-    /// 一度でも始めたか。
+    /// 最後に再起動が必要になってから、一度でも始めたか。
     pub has_started: bool,
     /// 途中でやめた後、まだ始め直していない。
     is_interrupted: bool,
     states: BTreeMap<DeviceId, ConnectState>,
+}
+
+/// 書き込んだ設定を読ませるための再起動が、まだ要るか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartNeed {
+    Needed,
+    /// systemd がなく、手動で再起動したかどうかが分からない。
+    Unknown,
+    NotNeeded,
 }
 
 /// 結果画面で、利用者が今すること。
@@ -293,11 +302,20 @@ pub(crate) struct Connection {
 pub(crate) enum NextStep {
     Restart,
     TurnPowerOn,
-    /// 補助コマンドが、使用中だったデバイスをつなぎ直している。
+    /// 補助コマンドが、使用中だったデバイスをつなぎ直している。終わると自動で接続を始める。
     WaitForHelper,
-    /// 今試しているデバイスと、残りの台数。
-    TurnDevicesOn(DeviceId, usize),
+    /// 同じ。ただし、終わっても自動では始まらない。
+    WaitForHelperOnly,
+    /// 今試しているか、次に試すデバイスと、残りの台数。
+    TurnDevicesOn(Option<DeviceId>, usize),
     ConnectManually,
+    /// 電源を入れても変わらないものだけが残っている。
+    Fix {
+        /// 鍵が受け付けられないものがある。
+        key: bool,
+        /// Linux から見えないものがある。
+        adapter: bool,
+    },
     ConnectAgain,
     Done,
 }
@@ -811,7 +829,11 @@ impl App {
         }
         self.connection.is_running = false;
         self.connection.is_interrupted = true;
-        self.connection.states.retain(|_, state| state.is_done());
+        // 結果が確定したものは、待っても変わらないので、次に試すまで残す。
+        self.connection.states.retain(|_, state| {
+            use ConnectState::{Connecting, Failed, Waiting};
+            !matches!(state, Connecting | Waiting | Failed)
+        });
         vec![Effect::StopConnecting]
     }
 
@@ -823,7 +845,7 @@ impl App {
         }
     }
 
-    /// BlueZ の状態から、ほかの方法でつながったデバイスを済みにする。
+    /// BlueZ の状態から、ほかの方法でつながったデバイスと、後から戻ったデバイスを反映する。
     fn note_connected(&mut self) {
         // 接続を試した直後は、下位の接続が残っているだけでもつながって見える。
         let is_unreliable = self.connection.is_running
@@ -833,37 +855,98 @@ impl App {
         if is_unreliable {
             return;
         }
+        let Some(bluez) = &self.bluez else {
+            return;
+        };
         for id in self.unconnected() {
-            let device = self.bluez.as_ref().and_then(|b| b.device(id.0, id.1));
-            if device.is_some_and(|d| d.connected) {
+            // 鍵の拒否は待たずに返るので、終わった直後でもつながって見える。
+            let is_rejected = self.connect_state(id) == ConnectState::KeyRejected;
+            let is_connected = bluez.device(id.0, id.1).is_some_and(|d| d.connected);
+            if is_connected && !is_rejected {
                 self.connection.states.insert(id, ConnectState::Connected);
+            }
+        }
+        for (address, result) in &mut self.outcome.reconnect {
+            let mut devices = bluez.devices.iter();
+            if devices.any(|d| d.address == *address && d.connected) {
+                *result = ReconnectResult::Connected;
             }
         }
     }
 
-    /// 今することのうち、最初に当てはまるもの。対象がなければ `None`。
+    /// 順番待ちのデバイスが、待っていれば試されるか。
+    pub(crate) fn is_queue_moving(&self) -> bool {
+        self.connection.is_running || (self.run.is_some() && self.can_connect_after_run())
+    }
+
+    /// 補助コマンドが終わったら、自動で接続を始めてよいか。
+    fn can_connect_after_run(&self) -> bool {
+        let is_restarted = matches!(self.outcome.service, Some((ServiceResult::Restarted, _)));
+        is_restarted && self.outcome.power != Some(PowerResult::Timeout)
+    }
+
+    pub(crate) fn restart_need(&self) -> RestartNeed {
+        if !self.outcome.needs_restart {
+            RestartNeed::NotNeeded
+        } else if self.env.systemd || !self.connection.has_started {
+            RestartNeed::Needed
+        } else if self.unconnected().is_empty() {
+            // 全台がつながったのだから、新しい設定は読まれている。
+            RestartNeed::NotNeeded
+        } else {
+            RestartNeed::Unknown
+        }
+    }
+
+    /// 再起動するまで、新しい設定は読まれない。前に接続を試したことは、手がかりにならない。
+    fn require_restart(&mut self) {
+        self.outcome.needs_restart = true;
+        self.connection.has_started = false;
+    }
+
+    /// 今することのうち、最初に当てはまるもの。なければ `None`。
     pub(crate) fn next_step(&self) -> Option<NextStep> {
         let waiting = self.unconnected();
-        let has = |state| waiting.iter().any(|&id| self.connect_state(id) == state);
-        let must_restart =
-            self.outcome.needs_restart && (self.env.systemd || !self.connection.has_started);
+        let find = |state| {
+            let mut ids = waiting.iter().copied();
+            ids.find(|&id| self.connect_state(id) == state)
+        };
+        let has = |state| find(state).is_some();
+        let must_restart = self.restart_need() == RestartNeed::Needed;
+        if waiting.is_empty() {
+            let is_done =
+                self.connection_targets().next().is_some() && self.run.is_none() && !must_restart;
+            return is_done.then_some(NextStep::Done);
+        }
         let is_power_lost =
             self.outcome.power == Some(PowerResult::Timeout) || has(ConnectState::PowerOff);
-        Some(if waiting.is_empty() {
-            self.connection_targets().next()?;
-            NextStep::Done
-        } else if must_restart {
+        let is_fixable = |id: &DeviceId| {
+            let state = self.connect_state(*id);
+            matches!(state, ConnectState::KeyRejected | ConnectState::NotFound)
+        };
+        Some(if must_restart {
             NextStep::Restart
+        } else if self.connection.is_running {
+            // 巡回の間は、応答のなかったものが次に試すデバイスにあたる。
+            let current = find(ConnectState::Connecting)
+                .or_else(|| find(ConnectState::Waiting))
+                .or_else(|| find(ConnectState::Failed));
+            NextStep::TurnDevicesOn(current, waiting.len())
+        } else if self.run.is_some() {
+            if self.can_connect_after_run() {
+                NextStep::WaitForHelper
+            } else {
+                NextStep::WaitForHelperOnly
+            }
         } else if is_power_lost {
             NextStep::TurnPowerOn
-        } else if self.run.is_some() {
-            NextStep::WaitForHelper
-        } else if self.connection.is_running {
-            let find = |state| waiting.iter().find(|&&id| self.connect_state(id) == state);
-            let current = find(ConnectState::Connecting).or_else(|| find(ConnectState::Waiting));
-            NextStep::TurnDevicesOn(*current.unwrap_or(&waiting[0]), waiting.len())
         } else if has(ConnectState::Unavailable) {
             NextStep::ConnectManually
+        } else if waiting.iter().all(is_fixable) {
+            NextStep::Fix {
+                key: has(ConnectState::KeyRejected),
+                adapter: has(ConnectState::NotFound),
+            }
         } else {
             NextStep::ConnectAgain
         })
@@ -916,7 +999,8 @@ impl App {
             && self.guide.is_none();
         if key.code == KeyCode::Char('q') && !is_typing {
             // 閉じると失われるものがあれば、1 回目は知らせるだけにする。
-            let is_pending = self.outcome.needs_restart || !self.unconnected().is_empty();
+            let is_pending =
+                self.restart_need() == RestartNeed::Needed || !self.unconnected().is_empty();
             if is_pending && previous != Some(Notice::QuitPending) {
                 self.notice = Some(Notice::QuitPending);
                 return vec![];
@@ -1317,7 +1401,7 @@ impl App {
             // 書き直したら、対象かどうかも、済んだかどうかも決め直す。
             self.connection.states.remove(&id);
             self.known_paired.insert(id);
-            self.outcome.needs_restart = true;
+            self.require_restart();
         }
         let has_backup = self.outcome.undos.iter().any(|u| u.devices.contains(&id));
         if result == DeviceResult::Created && !has_backup {
@@ -1369,7 +1453,7 @@ impl App {
                     ServiceResult::Restarted | ServiceResult::StopFailed => {
                         self.outcome.needs_restart = false;
                     }
-                    ServiceResult::StartFailed => self.outcome.needs_restart = true,
+                    ServiceResult::StartFailed => self.require_restart(),
                     ServiceResult::Skipped => {}
                 }
                 self.outcome.power = None;
@@ -1425,8 +1509,7 @@ impl App {
         if self.current == ScreenId::Writing {
             self.enter(ScreenId::Result);
         }
-        let is_restarted = matches!(self.outcome.service, Some((ServiceResult::Restarted, _)));
-        if is_restarted && self.outcome.power != Some(PowerResult::Timeout) {
+        if self.can_connect_after_run() {
             return self.start_connecting();
         }
         vec![]
@@ -1462,7 +1545,7 @@ impl App {
             if run.stage.is_some() {
                 // どこまで進んだか分からないので、再起動が要るものとして扱う。
                 // 前の実行の再起動の結果は、もう当てはまらない。
-                self.outcome.needs_restart = true;
+                self.require_restart();
                 self.outcome.service = None;
                 self.outcome.power = None;
                 self.outcome.reconnect.clear();
@@ -2153,7 +2236,7 @@ mod tests {
             assert_eq!(done(&mut app), [connecting(1, targets)]);
             exits(&mut app, DONE_EXIT);
             assert_eq!(app.buttons(), [Button::Back, Button::StopConnecting]);
-            let step = NextStep::TurnDevicesOn(id(1), targets.len());
+            let step = NextStep::TurnDevicesOn(Some(id(1)), targets.len());
             assert_eq!(app.next_step(), Some(step));
         }
         // done を返さずに終わっても、再起動に成功していれば始める。
@@ -2296,6 +2379,253 @@ mod tests {
         assert_eq!(press(&mut app, &[Right, Enter]), [connecting(1, &[1])]);
         app.update(Event::ConnectFinished { session: 1 });
         assert_eq!(app.next_step(), Some(NextStep::ConnectAgain));
+    }
+
+    /// 1 番と 2 番の両方が対象で、接続を試しているところ。
+    fn trying(states: [ConnectState; 2]) -> App {
+        let mut app = written(ServicesResult::None, ServiceResult::Restarted);
+        done(&mut app);
+        exits(&mut app, DONE_EXIT);
+        connect(&mut app, 1, 1, states[0]);
+        connect(&mut app, 1, 2, states[1]);
+        app
+    }
+
+    fn reconnect(last: u8, result: ReconnectResult) -> HelperEvent {
+        let address = addr(last);
+        HelperEvent::Reconnect { address, result }
+    }
+
+    #[test]
+    fn the_next_step_is_the_first_that_applies() {
+        use ConnectState::*;
+        let fix = |key, adapter| NextStep::Fix { key, adapter };
+        for (states, expected) in [
+            ([PowerOff, Unavailable], NextStep::TurnPowerOn),
+            ([KeyRejected, PowerOff], NextStep::TurnPowerOn),
+            ([Unavailable, Failed], NextStep::ConnectManually),
+            ([KeyRejected, KeyRejected], fix(true, false)),
+            ([Connected, KeyRejected], fix(true, false)),
+            ([NotFound, Ready], fix(false, true)),
+            ([NotFound, KeyRejected], fix(true, true)),
+            ([KeyRejected, Failed], NextStep::ConnectAgain),
+            ([Failed, NotFound], NextStep::ConnectAgain),
+            ([Ready, Connected], NextStep::Done),
+        ] {
+            let mut app = trying(states);
+            app.update(Event::ConnectFinished { session: 1 });
+            assert_eq!(app.next_step(), Some(expected), "{states:?}");
+        }
+        // 試している間は、今か次に試すデバイスを示す。出ていないボタンは案内しない。
+        for (states, current) in [
+            ([Failed, Connecting], Some(2)),
+            ([Failed, Waiting], Some(2)),
+            ([Waiting, Connecting], Some(2)),
+            ([KeyRejected, Failed], Some(2)),
+            ([PowerOff, Connecting], Some(2)),
+            ([Unavailable, Failed], Some(2)),
+            ([KeyRejected, NotFound], None),
+        ] {
+            let app = trying(states);
+            let step = NextStep::TurnDevicesOn(current.map(id), 2);
+            assert_eq!(app.next_step(), Some(step), "{states:?}");
+        }
+    }
+
+    #[test]
+    fn the_wait_for_the_helper_tells_whether_connecting_follows() {
+        let mut app = written(ServicesResult::Kept, ServiceResult::Restarted);
+        assert_eq!(app.next_step(), Some(NextStep::WaitForHelper));
+        assert!(app.is_queue_moving());
+        helper(&mut app, vec![power(PowerResult::Timeout)]);
+        assert_eq!(app.next_step(), Some(NextStep::WaitForHelperOnly));
+        assert!(!app.is_queue_moving());
+        assert_eq!(done(&mut app), []);
+        assert_eq!(app.next_step(), Some(NextStep::TurnPowerOn));
+
+        let app = written(ServicesResult::Kept, ServiceResult::StopFailed);
+        assert_eq!(app.next_step(), Some(NextStep::WaitForHelperOnly));
+    }
+
+    /// 済んでいない対象がなければ、途中の案内は出さない。
+    #[test]
+    fn nothing_is_asked_without_a_waiting_device() {
+        // 対象なし。
+        for result in [ServiceResult::Restarted, ServiceResult::Skipped] {
+            let mut app = at_devices(&[2], &[2]);
+            press(&mut app, &[SPACE, Enter, Right, Enter]);
+            helper(
+                &mut app,
+                vec![READY, replaced_event(2, "d1"), service(result)],
+            );
+            assert_eq!(app.next_step(), None);
+            helper(&mut app, vec![power(PowerResult::Timeout)]);
+            assert_eq!(app.next_step(), None);
+            assert_eq!(done(&mut app), []);
+            assert_eq!(app.next_step(), None, "{result:?}");
+        }
+        // 補助コマンドの再接続で全台が済んでも、終わるまでは何も出さない。
+        let mut app = written(ServicesResult::Kept, ServiceResult::Restarted);
+        let connected = reconnect(1, ReconnectResult::Connected);
+        let others = reconnect(8, ReconnectResult::Trying);
+        helper(&mut app, vec![connected, others]);
+        assert_eq!(app.next_step(), None);
+        helper(&mut app, vec![power(PowerResult::Timeout)]);
+        assert_eq!(app.next_step(), None);
+        helper(&mut app, vec![power(PowerResult::Ok)]);
+        done(&mut app);
+        assert_eq!(app.next_step(), Some(NextStep::Done));
+    }
+
+    #[test]
+    fn a_needed_restart_hides_the_completion() {
+        for systemd in [true, false] {
+            let mut app = trying([ConnectState::Connected; 2]);
+            app.env.systemd = systemd;
+            app.update(Event::ConnectFinished { session: 1 });
+            assert_eq!(app.next_step(), Some(NextStep::Done));
+            assert_eq!(app.restart_need(), RestartNeed::NotNeeded);
+            // 対応サービスの一覧を引き継いだデバイスは、対象にならない。
+            press(&mut app, &[Esc, Enter]);
+            press(&mut app, &[Right].repeat(1 + usize::from(systemd)));
+            press(&mut app, &[Enter]);
+            helper(&mut app, vec![READY, replaced_event(2, "d1")]);
+            // 1 番は、前に書いた設定が残っている。
+            let failed = device_event(1, DeviceResult::Failed);
+            helper(&mut app, vec![failed, service(ServiceResult::Skipped)]);
+            done(&mut app);
+            exits(&mut app, DONE_EXIT);
+            assert_eq!(app.unconnected(), []);
+            assert_eq!(app.restart_need(), RestartNeed::Needed);
+            assert_eq!(app.next_step(), None, "systemd: {systemd}");
+            let q = KeyCode::Char('q');
+            assert!(press(&mut app, &[q]).is_empty());
+            assert_eq!(press(&mut app, &[q]), [Effect::Quit]);
+        }
+    }
+
+    #[test]
+    fn without_systemd_trying_to_connect_weakens_the_restart() {
+        let q = KeyCode::Char('q');
+        // 接続を試し終えた状態。
+        let tried = |state| {
+            let mut app = written(ServicesResult::Kept, ServiceResult::Skipped);
+            app.env.systemd = false;
+            done(&mut app);
+            exits(&mut app, DONE_EXIT);
+            assert_eq!(app.restart_need(), RestartNeed::Needed);
+            press(&mut app, &[Right, Enter]);
+            assert_eq!(app.restart_need(), RestartNeed::Unknown);
+            connect(&mut app, 1, 1, state);
+            app.update(Event::ConnectFinished { session: 1 });
+            app
+        };
+        let mut app = tried(ConnectState::Failed);
+        assert_eq!(app.restart_need(), RestartNeed::Unknown);
+        assert!(press(&mut app, &[q]).is_empty());
+        let mut app = tried(ConnectState::Connected);
+        assert_eq!(app.restart_need(), RestartNeed::NotNeeded);
+        assert_eq!(press(&mut app, &[q]), [Effect::Quit]);
+
+        // 新しい設定は、もう一度再起動するまで読まれない。
+        let stage = HelperEvent::Stage {
+            name: StageName::Writing,
+        };
+        let write =
+            |last, result| vec![device_event(last, result), service(ServiceResult::Skipped)];
+        for (events, exit, expected) in [
+            (
+                write(1, DeviceResult::Created),
+                DONE_EXIT,
+                RestartNeed::Needed,
+            ),
+            (
+                write(1, DeviceResult::Failed),
+                DONE_EXIT,
+                RestartNeed::Unknown,
+            ),
+            (
+                vec![service(ServiceResult::StartFailed)],
+                DONE_EXIT,
+                RestartNeed::Needed,
+            ),
+            (vec![stage], (Some(137), true, false), RestartNeed::Needed),
+        ] {
+            let mut app = tried(ConnectState::Failed);
+            press(&mut app, &[Esc, Enter, Right, Enter]);
+            assert_eq!(app.screen(), ScreenId::Writing);
+            helper(&mut app, vec![READY]);
+            helper(&mut app, events.clone());
+            exits(&mut app, exit);
+            assert_eq!(app.restart_need(), expected, "{events:?}");
+            let is_restart = app.next_step() == Some(NextStep::Restart);
+            assert_eq!(is_restart, expected == RestartNeed::Needed);
+        }
+    }
+
+    #[test]
+    fn stopping_keeps_the_results_that_are_settled() {
+        use ConnectState::*;
+        for (state, expected) in [
+            (Waiting, Waiting),
+            (Connecting, Waiting),
+            (Failed, Waiting),
+            (KeyRejected, KeyRejected),
+            (NotFound, NotFound),
+            (PowerOff, PowerOff),
+            (Unavailable, Unavailable),
+            (Ready, Ready),
+        ] {
+            let mut app = trying([state, Connecting]);
+            assert!(app.is_queue_moving());
+            assert_eq!(press(&mut app, &[Right, Enter]), [Effect::StopConnecting]);
+            assert!(!app.is_queue_moving());
+            assert_eq!(app.connect_state(id(1)), expected);
+            assert_eq!(app.connect_state(id(2)), Waiting);
+            // もう一度選べば、済んだもの以外をすべて試し直す。
+            let targets: &[u8] = if state == Ready { &[2] } else { &[1, 2] };
+            assert_eq!(press(&mut app, &[Right, Enter]), [connecting(2, targets)]);
+            let again = if state == Ready { Ready } else { Waiting };
+            assert_eq!(app.connect_state(id(1)), again);
+        }
+    }
+
+    #[test]
+    fn a_rejected_key_is_not_done_even_if_bluez_shows_a_connection() {
+        let connected = |devices: &[u8]| {
+            let mut state = bluez(devices).unwrap();
+            for device in &mut state.devices {
+                device.connected = true;
+            }
+            Event::Bluez(Some(state))
+        };
+        let mut app = trying([ConnectState::KeyRejected, ConnectState::NotFound]);
+        app.update(Event::ConnectFinished { session: 1 });
+        app.update(connected(&[1, 2]));
+        assert_eq!(app.unconnected(), [id(1)]);
+        assert_eq!(app.connect_state(id(1)), ConnectState::KeyRejected);
+
+        // 使用中だったデバイスは、戻ったと分かれば案内をやめる。
+        let mut app = written(ServicesResult::Kept, ServiceResult::Restarted);
+        for (last, result) in [
+            (7, ReconnectResult::NotFound),
+            (8, ReconnectResult::Failed),
+            (6, ReconnectResult::Failed),
+        ] {
+            helper(&mut app, vec![reconnect(last, result)]);
+        }
+        let results = |app: &App| -> Vec<_> { app.outcome.reconnect.iter().map(|r| r.1).collect() };
+        let before = results(&app);
+        app.update(connected(&[7, 8]));
+        assert_eq!(results(&app), before, "補助コマンドの動作中");
+        done(&mut app);
+        exits(&mut app, DONE_EXIT);
+        app.update(connected(&[7, 8]));
+        assert_eq!(results(&app), before, "接続を試している");
+        app.update(Event::ConnectFinished { session: 1 });
+        app.update(connected(&[7, 8]));
+        use ReconnectResult::{Connected, Failed};
+        assert_eq!(results(&app), [Connected, Connected, Failed]);
     }
 
     #[test]
