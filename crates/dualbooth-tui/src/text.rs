@@ -62,6 +62,8 @@ texts! {
     RestartNow: "今すぐ再起動", "Restart now";
     Retry: "やり直す", "Try again";
     ChooseElevator: "別の認証方法にする", "Use another method";
+    ConnectAgain: "もう一度接続する", "Connect again";
+    StopConnecting: "接続をやめる", "Stop connecting";
 
     // キー案内
     KeyMove: "移動", "Move";
@@ -153,6 +155,8 @@ texts! {
     NothingSelected: "デバイスが選ばれていません。Space で選んでください。", "No device is selected. Press Space to select one.";
     UnwrittenNotListed: "書き込めなかったデバイスのうち、今の一覧では選べないものがあります（{}）。元の場所を読み込み直してください。", "Some devices that were not written cannot be selected in this list ({}). Read the original location again.";
     SelectionReduced: "読み直した内容にないか、書き込めなくなったため、選択から外しました: {}", "Removed from the selection because they are gone or can no longer be written: {}";
+    ConnectPending: "まだ接続していないデバイスが {}あります。r を押すと、結果の画面で続きを確かめられます。", "Not connected yet: {}. Press r to see the progress on the result screen.";
+    QuitPending: "まだ終わっていない操作があります（最初の接続、または bluetooth サービスの再起動）。自分で済ませたなら、もう一度 q を押すと終了します。", "Something is not finished (a first connection or a restart of the bluetooth service). If you have done it yourself, press q again to quit.";
     SideClassic: "Classic 側", "Classic side";
     SideLe: "BLE 側", "BLE side";
     OnlyClassic: "Classic 側だけを書き込みます。", "Only the Classic side will be written.";
@@ -169,20 +173,26 @@ texts! {
     CountCreate: "新規", "new";
     CountReplace: "置き換え", "replacing";
     CountReplaceIfExists: "登録があれば置き換え", "replacing if paired";
+    NamesCreate: "新規", "New";
+    NamesReplace: "置き換え", "Replacing";
+    NamesReplaceIfExists: "登録があれば置き換え", "Replacing if paired";
+    OtherDevices: "ほか {} 台", "and {} more";
+    ChooseWorkingInWindows: "今 Windows で使えているデバイスだけを選んでください。", "Choose only devices that work in Windows now.";
+    RepairedInLinux: "後から Linux でペアリングし直したデバイスを置き換えると、使えなくなるおそれがあります。", "A device that you later paired again in Linux may stop working if you replace it.";
     WillCreate: "新しく登録します", "Will be added";
     WillReplace: "既存の登録を置き換えます", "Will replace the existing pairing";
     WillReplaceIfExists: "登録があれば置き換えます", "Will replace the pairing if there is one";
-    ReplaceLoses: "置き換えるデバイスでは、Linux 側で付けた名前、信頼やブロックなどの設定は失われます。", "For replaced devices, settings made in Linux such as the name, trust and block are lost.";
-    KeepsServices: "対応サービスの一覧だけを引き継ぎます。元の設定はバックアップします。", "Only the list of supported services is kept. The old settings are backed up.";
-    WillTrust: "選んだデバイスを信頼済みとして登録します。接続のたびに許可を求めなくなります。", "The selected devices are registered as trusted. They can connect without asking each time.";
+    ReplaceLoses: "置き換えると、Linux 側で付けた名前や、信頼・ブロックなどの設定は失われます。", "Replacing loses settings made in Linux, such as the name, trust and block.";
+    KeepsServices: "対応サービスの一覧だけを引き継ぎ、元の設定はバックアップします。", "Only the list of supported services is kept, and the old settings are backed up.";
+    WillTrust: "信頼済みとして登録し、接続のたびに許可を求めなくなります。", "Devices are registered as trusted and connect without asking each time.";
     WillDisconnectAll: "再起動すると、すべての Bluetooth デバイスが一度切断されます。", "Restarting disconnects all Bluetooth devices for a moment.";
-    KeyboardNamed: "「{}」を使用中です。", "You are using \"{}\".";
+    KeyboardNamed: "{}を使用中です。", "You are using {}.";
     KeyboardUnnamed: "Bluetooth キーボードを使用中です。", "You are using a Bluetooth keyboard.";
-    KeyboardInUse: "再起動してつながり直すまで（長いと約 5 分）は入力できません。書き込みと再起動は自動で進みます。戻らないときは、キーを押すか、キーボードの電源を入れ直してください。", "You cannot type until it reconnects after the restart (up to about 5 minutes). Writing and restarting continue on their own. If it does not come back, press a key or turn the keyboard off and on.";
-    KeyboardIsTarget: "設定が合わないと、このキーボードは再接続できません。USB か本体のキーボードで操作できることを確かめてから実行してください。元に戻すコマンドは、結果画面に表示します。", "This keyboard is one of the devices to write. If the settings do not match, it cannot reconnect. Make sure you can use a USB or built-in keyboard first. The result screen shows a command to undo the change.";
+    KeyboardInUse: "つながり直すまで（長いと約 5 分）入力できません。戻らなければ、キーを押すか電源を入れ直してください。", "You cannot type until it reconnects (up to about 5 minutes). If it does not come back, press a key or turn it off and on.";
+    KeyboardIsTarget: "このキーボードも書き込みます。設定が合わないと再接続できません。先に USB か本体のキーボードを使えるようにしてください。戻すコマンドは結果画面に出ます。", "This keyboard is also written. If the settings do not match, it cannot reconnect. Have a USB or built-in keyboard ready first. The result screen shows the command to undo.";
     AdapterMissingEffect: "このアダプターをつなぐまで、書き込んだ設定は使われません。", "The settings are not used until this adapter is connected.";
     UntrustedHelper: "root で実行するファイル", "File to run as root";
-    UntrustedHelperNote: "このファイルは、管理者以外でも書き換えられる場所にあります。心当たりのない場所なら、実行しないでください。", "This file can be changed by users other than the administrator. Do not continue if you do not recognize the location.";
+    UntrustedHelperNote: "次のファイルを root で実行します。管理者以外でも書き換えられる場所にあるので、心当たりがなければ実行しないでください。", "The file below runs as root, but other users can change it. Do not continue if you do not recognize it.";
     NoSystemd: "この環境では、bluetooth サービスを自動で再起動できません。書き込んだ後、手動で再起動してください。", "The bluetooth service cannot be restarted automatically on this system. Restart it yourself after writing.";
 
     // 書き込み中
@@ -199,10 +209,12 @@ texts! {
     StageWaiting: "待機中", "Waiting";
 
     // 結果
-    HeadingWritten: "書き込みの結果", "Written devices";
+    HeadingWritten: "書き込みの結果", "Results by device";
     HeadingService: "bluetooth サービス", "Bluetooth service";
     HeadingUndo: "元に戻すには", "To undo";
-    HeadingFirstConnect: "最初の接続", "First connection";
+    HeadingFirstConnect: "デバイスの接続", "Device connections";
+    HeadingReconnected: "使用中だったデバイス", "Devices that were in use";
+    ConnectionLabel: "接続", "Connection";
     SummaryWritten: "書き込みました", "Written";
     SummaryNotWritten: "書き込めませんでした", "Not written";
     ResultCreated: "新しく登録しました", "Registered";
@@ -215,12 +227,24 @@ texts! {
     BackupAt: "元の設定のバックアップ:", "Backup of the old settings:";
     BackupOfWritten: "このアプリで新しく登録した設定のバックアップ:", "Backup of the settings first registered by this app:";
     RestoreInOrder: "上から順にすべて実行すると、最初に置き換える前の設定に戻ります。", "Run all of them from top to bottom to return to the settings before the first replacement.";
+    RestoreManyBelow: "元に戻すコマンドが {} つあります。下にある順に、すべて実行してください。", "There are {} commands to undo the changes. Run all of them in the order shown below.";
     UndoTargets: "対象", "For";
     RestoreWith: "元に戻すコマンド:", "Command to undo the change:";
     RestartManually: "手動で再起動するコマンド:", "Command to restart it yourself:";
     RestartManuallyOther: "OpenRC の例です。ほかの環境では、それぞれの方法で再起動してください。", "This is an example for OpenRC. On other systems, restart the service in their own way.";
     CheckService: "サービスの状態を確かめるコマンド:", "Command to check the service:";
-    FirstConnect: "次のデバイスは、最初の 1 回だけ Linux 側から接続してください。デバイスの電源を入れ、デスクトップの Bluetooth 設定か、次のコマンドを使います。", "Connect to these devices from Linux the first time. Turn the device on, then use the Bluetooth settings of your desktop or this command.";
+    FirstConnect: "デバイスの電源を入れてください。アプリが順に接続します。", "Turn the devices on. The app connects them one by one.";
+    FirstConnectAfterRestart: "あと 1 つ操作が必要です。", "One more step is needed.";
+    RestartToConnect: "［今すぐ再起動］を選ぶと、アプリが最初の接続まで行います。", "Choose [Restart now], and the app also makes the first connection.";
+    RestartManuallyToConnect: "手動で再起動した後、［もう一度接続する］を選んでください。", "Restart the service yourself, then choose [Connect again].";
+    FirstConnectPowerOff: "Bluetooth の電源を入れてから、［もう一度接続する］を選んでください。", "Turn Bluetooth on, then choose [Connect again].";
+    FirstConnectSoon: "使用中だったデバイスをつなぎ直しています。終わりしだい、新しいデバイスに接続します。", "Reconnecting the devices that were in use. The new devices are connected after that.";
+    FirstConnectNow: "いま「{}」に接続しています（残り {}）。", "Now connecting to \"{}\" ({} left).";
+    FirstConnectPending: "まだ接続していないデバイスがあります。電源を入れて［もう一度接続する］を選んでください。", "Some devices are not connected yet. Turn them on and choose [Connect again].";
+    FirstConnectHelp: "電源が入っていても接続できなければ、Windows で使えるか確かめてください。デスクトップの Bluetooth 設定からも接続できます。", "If a device is on but does not connect, check that it works in Windows. You can also connect it from the Bluetooth settings of your desktop.";
+    FirstConnectManually: "アプリから接続できません。デスクトップの Bluetooth 設定から接続してください。", "The app cannot connect. Connect from the Bluetooth settings of your desktop.";
+    FirstConnectDone: "最初の接続が終わりました。", "The first connection is complete.";
+    ConnectCommand: "設定から接続できなければ、次のコマンドを使います。", "If the settings do not work, use this command.";
     ServicesNotKept: "対応サービスの一覧は引き継げませんでした。", "The list of supported services could not be kept.";
     ServiceRestarted: "bluetooth サービスを再起動しました。", "The bluetooth service was restarted.";
     ServiceSkipped: "再起動していません。新しい設定は、bluetooth サービスを再起動するまで使われません。早めに再起動してください。", "Not restarted. The new settings are not used until the bluetooth service restarts. Restart it soon.";
@@ -234,7 +258,16 @@ texts! {
     PowerChecking: "電源と接続の状態を確かめています。", "Checking the power and connections.";
     Reconnecting: "接続し直しています", "Reconnecting";
     Reconnected: "接続しました", "Connected";
-    WakeDevice: "戻りません。キーを押すか、電源を入れ直してください", "Not back yet. Press a key on it, or turn it off and on";
+    WakeDevice: "戻りません", "Not back yet";
+    WakeDeviceHelp: "戻らないデバイスは、キーを押すか、電源を入れ直してください。", "If a device does not come back, press a key on it or turn it off and on.";
+    ConnectWaiting: "順番待ち", "Waiting";
+    Connecting: "接続を試しています", "Connecting";
+    ConnectReady: "デバイス側から接続してください", "Connect from the device";
+    ConnectFailed: "応答がありません", "No response";
+    ConnectKeyRejected: "鍵が受け付けられません", "The key was rejected";
+    ConnectPowerOff: "Bluetooth の電源が切れています", "Bluetooth is turned off";
+    ConnectNotFound: "Linux から見えません", "Not visible in Linux";
+    ConnectUnavailable: "操作できません", "Cannot be controlled";
     RestartNowNote: "「今すぐ再起動」を選ぶと、すべての Bluetooth デバイスが一度切断されます。", "\"Restart now\" disconnects all Bluetooth devices for a moment.";
 
     // エラー

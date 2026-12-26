@@ -3,20 +3,24 @@
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use dualbooth_core::bluez::{Busctl, QUERY_TIMEOUT};
+use dualbooth_core::command::{SYSTEM_PATH, find_program};
 use dualbooth_core::elevate::{Elevator, Session, find_helper, helper_command};
 use dualbooth_core::protocol::{self, HelperEvent, Request};
-use dualbooth_core::{LoadError, Source, bluetooth_keyboards, load, query_bluez};
+use dualbooth_core::{LoadError, Source, bluetooth_keyboards, connect_devices, load, query_bluez};
 
-use crate::app::Event;
+use crate::app::{DeviceId, Event};
 
 pub struct Worker {
     events: Sender<Event>,
     loads: Sender<Source>,
+    connector: Connector,
     sandbox: Option<PathBuf>,
 }
 
@@ -37,10 +41,26 @@ impl Worker {
             }
         });
         Self {
+            connector: Connector::new(events.clone(), sandbox.clone()),
             events,
             loads,
             sandbox,
         }
+    }
+
+    pub fn connect(&self, session: u32, devices: Vec<DeviceId>) {
+        self.connector.start(session, devices);
+    }
+
+    /// 後始末を待たずに戻る。
+    pub fn stop_connecting(&self) {
+        self.connector.stop();
+    }
+
+    /// アプリを終える前に、最初の接続をやめる。後始末は少しだけ待つ。
+    pub fn finish(&self) {
+        self.connector.stop();
+        self.connector.wait_until_idle(Duration::from_secs(1));
     }
 
     pub fn load(&self, source: Source) {
@@ -102,6 +122,87 @@ impl Worker {
         );
         Session::spawn(command.ok_or_else(missing)?)
     }
+}
+
+/// 最初の接続を行うスレッド。
+///
+/// BlueZ への操作が重ならないよう、1 つのスレッドで順に行う。やめた直後に始め直しても、
+/// 前の後始末が終わってから始まる。
+struct Connector {
+    jobs: Sender<(u32, Vec<DeviceId>)>,
+    /// 続けてよい `session`。0 なら、どれも続けない。
+    wanted: Arc<AtomicU32>,
+    /// 接続している間は、スレッドが持ち続ける。
+    is_busy: Arc<Mutex<()>>,
+}
+
+impl Connector {
+    /// sandbox では、偽物がなくても実機の `busctl` を使わない。
+    fn new(events: Sender<Event>, sandbox: Option<PathBuf>) -> Self {
+        let (jobs, requests) = channel::<(u32, Vec<DeviceId>)>();
+        let wanted = Arc::new(AtomicU32::new(0));
+        let is_busy = Arc::new(Mutex::new(()));
+        let (current, busy) = (Arc::clone(&wanted), Arc::clone(&is_busy));
+        thread::spawn(move || {
+            for (session, devices) in requests {
+                let _guard = busy.lock();
+                let is_cancelled = || current.load(Ordering::Relaxed) != session;
+                let (busctl, time_scale) = connection_tools(sandbox.as_deref());
+                let mut report = |device, state| {
+                    let _ = events.send(Event::Connect {
+                        session,
+                        device,
+                        state,
+                    });
+                };
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    connect_devices(
+                        busctl.as_ref(),
+                        &devices,
+                        time_scale,
+                        &is_cancelled,
+                        &mut report,
+                    );
+                }));
+                let _ = events.send(Event::ConnectFinished { session });
+            }
+        });
+        Self {
+            jobs,
+            wanted,
+            is_busy,
+        }
+    }
+
+    fn start(&self, session: u32, devices: Vec<DeviceId>) {
+        self.wanted.store(session, Ordering::Relaxed);
+        let _ = self.jobs.send((session, devices));
+    }
+
+    fn stop(&self) {
+        self.wanted.store(0, Ordering::Relaxed);
+    }
+
+    fn wait_until_idle(&self, limit: Duration) {
+        const INTERVAL: Duration = Duration::from_millis(20);
+        let mut waited = Duration::ZERO;
+        while self.is_busy.try_lock().is_err() && waited < limit {
+            thread::sleep(INTERVAL);
+            waited += INTERVAL;
+        }
+    }
+}
+
+/// 最初の接続に使う `busctl` と、待ち時間の倍率。
+fn connection_tools(sandbox: Option<&Path>) -> (Option<Busctl>, f64) {
+    let Some(dir) = sandbox else {
+        return (find_program("busctl", SYSTEM_PATH).map(Busctl::new), 1.0);
+    };
+    let scale = std::fs::read_to_string(dir.join("time-scale"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|s: &f64| *s > 0.0 && *s <= 1.0);
+    (Some(Busctl::new(dir.join("busctl"))), scale.unwrap_or(1.0))
 }
 
 /// 応答を画面へ渡す。最初の応答か終了で `first` に知らせる。
@@ -167,6 +268,105 @@ pub fn untrusted_helper(is_sandbox: bool) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dualbooth_core::ConnectState;
+    use dualbooth_testkit::{FakeBluez, FakeBluezDevice, Sandbox};
+
+    const ADAPTER: &str = "0A:1B:2C:00:00:01";
+    const DEVICE: &str = "0A:1B:2C:00:00:02";
+
+    fn device() -> DeviceId {
+        (ADAPTER.parse().unwrap(), DEVICE.parse().unwrap())
+    }
+
+    /// `ConnectFinished` までの応答。
+    fn events_until_finished(events: &Receiver<Event>) -> Vec<(u32, Option<ConnectState>)> {
+        let mut seen = Vec::new();
+        loop {
+            match events.recv_timeout(Duration::from_secs(20)).unwrap() {
+                Event::Connect { session, state, .. } => seen.push((session, Some(state))),
+                Event::ConnectFinished { session } => {
+                    seen.push((session, None));
+                    return seen;
+                }
+                event => panic!("{event:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_sandbox_uses_only_its_own_busctl() {
+        let sandbox = Sandbox::new();
+        let (busctl, scale) = connection_tools(Some(sandbox.path()));
+        let expected = sandbox.path().join("busctl");
+        assert_eq!(busctl.unwrap().program(), expected, "偽物がなくても同じ");
+        assert!((scale - 0.01).abs() < f64::EPSILON);
+
+        // 偽物がなければ、実機のものを探さずにあきらめる。
+        let (sender, events) = channel();
+        let connector = Connector::new(sender, Some(sandbox.path().to_owned()));
+        connector.start(1, vec![device()]);
+        assert_eq!(
+            events_until_finished(&events),
+            [(1, Some(ConnectState::Unavailable)), (1, None)]
+        );
+    }
+
+    #[test]
+    fn a_new_session_starts_after_the_previous_cleanup() {
+        let sandbox = Sandbox::new();
+        sandbox.bluez(&FakeBluez {
+            adapters: vec![(ADAPTER.into(), true)],
+            devices: vec![FakeBluezDevice {
+                adapter: ADAPTER.into(),
+                address: DEVICE.into(),
+                paired: true,
+                ..FakeBluezDevice::default()
+            }],
+            appear_after_polls: 1,
+            ..FakeBluez::default()
+        });
+        // 1 回目の Connect だけが、応答しない。
+        let fake = sandbox.path().join("busctl");
+        std::fs::rename(&fake, sandbox.path().join("answer")).unwrap();
+        let dir = sandbox.path().display();
+        sandbox.script(
+            "busctl",
+            &format!(
+                "case \"$*\" in *' Connect') if [ ! -e {dir}/hung ]; then : > {dir}/hung; \
+                 exec sleep 20; fi ;; esac\nexec {dir}/answer \"$@\""
+            ),
+        );
+        let (sender, events) = channel();
+        let connector = Connector::new(sender, Some(sandbox.path().to_owned()));
+        connector.start(1, vec![device()]);
+        while !sandbox.path().join("hung").exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        connector.stop();
+        connector.start(2, vec![device()]);
+        let first = events_until_finished(&events);
+        assert_eq!(first.last(), Some(&(1, None)));
+        assert_eq!(first[first.len() - 2], (1, Some(ConnectState::Waiting)));
+        assert_eq!(
+            events_until_finished(&events),
+            [
+                (2, Some(ConnectState::Connecting)),
+                (2, Some(ConnectState::Connected)),
+                (2, None)
+            ]
+        );
+        let calls = sandbox.calls("busctl");
+        // answer も同じ記録に書くので、続いた分は 1 つに数える。
+        let mut methods: Vec<&str> = calls
+            .iter()
+            .filter_map(|c| c.split(' ').next_back())
+            .filter(|m| *m != "GetManagedObjects")
+            .collect();
+        methods.dedup();
+        assert_eq!(methods, ["Connect", "Disconnect", "Connect"]);
+        connector.wait_until_idle(Duration::from_secs(5));
+        assert!(connector.is_busy.try_lock().is_ok());
+    }
 
     #[test]
     fn only_a_leading_tilde_is_expanded() {

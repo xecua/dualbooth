@@ -4,6 +4,7 @@
 
 pub mod bluez;
 pub mod command;
+pub mod connect;
 pub mod convert;
 pub mod elevate;
 pub mod hive;
@@ -15,6 +16,7 @@ pub mod registry;
 pub mod source;
 
 pub use bluez::{BluezAdapter, BluezDevice, BluezState, LinuxStatus, query_bluez};
+pub use connect::{ConnectState, connect_devices};
 pub use convert::{
     CarriedServices, IRK_BYTE_ORDER, IrkByteOrder, ServiceUuid, carried_services, render_info,
 };

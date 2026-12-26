@@ -15,6 +15,7 @@ const ADAPTER: &str = "0A:1B:2C:00:00:01";
 const MOUSE: &str = "0A:1B:2C:00:00:02";
 const HEADPHONES: &str = "0A:1B:2C:00:00:03";
 const KEYBOARD: &str = "C0:FF:EE:00:00:04";
+const DUAL: &str = "C0:FF:EE:00:00:05";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -39,18 +40,21 @@ fn main() -> ExitCode {
 fn create(dir: &Path) {
     // 途中の表示も見えるよう、待ち時間は実物の 1/5 にする。
     let sandbox = Sandbox::persistent(dir, "0.2");
-    let device = |address: &str, name: &str, connected| FakeBluezDevice {
+    // 使用中のデバイスは、登録済みでつながっている。
+    let device = |address: &str, name: &str, is_in_use| FakeBluezDevice {
         adapter: ADAPTER.into(),
         address: address.into(),
         name: name.into(),
-        paired: true,
-        connected,
+        paired: is_in_use,
+        connected: is_in_use,
     };
     sandbox.bluez(&FakeBluez {
         adapters: vec![(ADAPTER.into(), true)],
         devices: vec![
             device(HEADPHONES, "My Headphones", true),
             device(KEYBOARD, "Example Keyboard", true),
+            // dual.hiv を新しく書き込むと、最初の接続まで進む。
+            device(DUAL, "Example Headphones", false),
         ],
         auto_enable: true,
         appear_after_polls: 3,
@@ -111,6 +115,10 @@ fn create(dir: &Path) {
     let mut files = dirty_hive(&before, &after, LogShape::SplitAcrossTwo);
     files.log1 = None;
     files.write_to(&input.join("logs-log2only.hiv"));
+    // 片方が 0 バイトなだけの状態。実機の Windows でも起きる。
+    let mut files = dirty_hive(&before, &after, LogShape::OneLog);
+    files.log2 = Some(vec![]);
+    files.write_to(&input.join("logs-one-empty.hiv"));
     let typical = clean(&FakeRegistry::typical());
     windows_drive(&input.join("drive"), &typical, false, None);
     windows_drive(&input.join("hibernated"), &typical, true, Some(b"hibr"));

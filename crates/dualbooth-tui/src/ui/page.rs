@@ -150,6 +150,14 @@ pub(crate) struct View {
     pub max_scroll: usize,
 }
 
+#[cfg(test)]
+impl View {
+    /// 一度に見える本文の行数。
+    pub fn visible(&self) -> usize {
+        self.height
+    }
+}
+
 impl Page {
     pub fn new(app: &App, title: TextId, body: Vec<Line<'static>>) -> Self {
         Self {
@@ -160,7 +168,7 @@ impl Page {
             scroll: Scroll::Offset(app.scroll),
             bottom: Vec::new(),
             buttons: None,
-            notice: None,
+            notice: app.notice.map(|n| notice_text(app.config.lang, n)),
             keys: Vec::new(),
             cursor: None,
         }
@@ -197,25 +205,6 @@ impl Page {
             ("q", TextId::KeyQuit),
         ]);
         page
-    }
-
-    pub fn set_notice(&mut self, app: &App) {
-        let lang = app.config.lang;
-        self.notice = app.notice.map(|notice| match notice {
-            Notice::NothingSelected => text(lang, TextId::NothingSelected).to_owned(),
-            Notice::CannotWrite => text(lang, TextId::CannotWrite).to_owned(),
-            Notice::SelectionReduced(count) => format::fill(
-                lang,
-                TextId::SelectionReduced,
-                &[&format::device_count(lang, count)],
-            ),
-            Notice::NoInput => text(lang, TextId::WritingNoInput).to_owned(),
-            Notice::UnwrittenNotListed(count) => format::fill(
-                lang,
-                TextId::UnwrittenNotListed,
-                &[&format::device_count(lang, count)],
-            ),
-        });
     }
 
     pub fn layout(&self, height: u16) -> View {
@@ -301,6 +290,19 @@ impl Page {
             spans.push(Span::raw(format!(" {}", text(lang, *label))));
         }
         Line::from(spans)
+    }
+}
+
+fn notice_text(lang: Lang, notice: Notice) -> String {
+    let count = |id, count| format::fill(lang, id, &[&format::device_count(lang, count)]);
+    match notice {
+        Notice::NothingSelected => text(lang, TextId::NothingSelected).to_owned(),
+        Notice::CannotWrite => text(lang, TextId::CannotWrite).to_owned(),
+        Notice::SelectionReduced(n) => count(TextId::SelectionReduced, n),
+        Notice::NoInput => text(lang, TextId::WritingNoInput).to_owned(),
+        Notice::UnwrittenNotListed(n) => count(TextId::UnwrittenNotListed, n),
+        Notice::ConnectPending(n) => count(TextId::ConnectPending, n),
+        Notice::QuitPending => text(lang, TextId::QuitPending).to_owned(),
     }
 }
 

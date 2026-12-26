@@ -9,8 +9,8 @@ use dualbooth_core::protocol::{
     RejectCode, Request, ServiceResult, ServicesResult, StageName,
 };
 use dualbooth_core::{
-    Adapter, BdAddr, BluezState, BtKeyboard, Device, LinuxStatus, LoadError, Loaded, Source,
-    StaleReason,
+    Adapter, BdAddr, BluezState, BtKeyboard, ConnectState, Device, LinuxStatus, LoadError, Loaded,
+    Source, StaleReason,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -74,6 +74,16 @@ pub enum Event {
         ready_seen: bool,
         done_seen: bool,
     },
+    /// 最初の接続の経過。
+    Connect {
+        session: u32,
+        device: DeviceId,
+        state: ConnectState,
+    },
+    /// 最初の接続をすべて試し終えたか、やめた。
+    ConnectFinished {
+        session: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +96,13 @@ pub enum Effect {
         request: Request,
     },
     Quit,
+    /// 最初の接続を始める。前のものが続いていれば、その後始末の後で始める。
+    Connect {
+        session: u32,
+        devices: Vec<DeviceId>,
+    },
+    /// 最初の接続をやめる。後始末を待たない。
+    StopConnecting,
 }
 
 /// 接続情報の入手方法。
@@ -117,6 +134,8 @@ pub enum Button {
     RestartNow,
     Retry,
     ChooseElevator,
+    ConnectAgain,
+    StopConnecting,
 }
 
 impl Button {
@@ -129,6 +148,8 @@ impl Button {
             Self::RestartNow => TextId::RestartNow,
             Self::Retry => TextId::Retry,
             Self::ChooseElevator => TextId::ChooseElevator,
+            Self::ConnectAgain => TextId::ConnectAgain,
+            Self::StopConnecting => TextId::StopConnecting,
         }
     }
 }
@@ -204,6 +225,10 @@ pub(crate) enum Notice {
     NoInput,
     /// 書けなかったデバイスのうち、今の一覧では選び直せない台数。
     UnwrittenNotListed(usize),
+    /// まだ接続していない台数。
+    ConnectPending(usize),
+    /// 終わっていない操作がある。もう一度 q を押すと終了する。
+    QuitPending,
 }
 
 /// 動作中の補助コマンド。
@@ -248,6 +273,33 @@ impl Success {
             Some(ServicesResult::DroppedInvalid | ServicesResult::DroppedKind)
         )
     }
+}
+
+/// 書き込んだデバイスへの、最初の接続の経過。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Connection {
+    /// 始めるたびに増やす。前の接続の、遅れて届く経過と区別する。
+    session: u32,
+    pub is_running: bool,
+    /// 一度でも始めたか。
+    pub has_started: bool,
+    /// 途中でやめた後、まだ始め直していない。
+    is_interrupted: bool,
+    states: BTreeMap<DeviceId, ConnectState>,
+}
+
+/// 結果画面で、利用者が今すること。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextStep {
+    Restart,
+    TurnPowerOn,
+    /// 補助コマンドが、使用中だったデバイスをつなぎ直している。
+    WaitForHelper,
+    /// 今試しているデバイスと、残りの台数。
+    TurnDevicesOn(DeviceId, usize),
+    ConnectManually,
+    ConnectAgain,
+    Done,
 }
 
 /// 1 回の書き込みで置き換えたデバイスと、その前の設定への戻し方。
@@ -415,6 +467,7 @@ pub struct App {
     pub(crate) run: Option<Run>,
     /// 終了通知より先に結果が決まった補助コマンドの数。遅れて届く通知は、もう使わない。
     unfinished_exits: usize,
+    pub(crate) connection: Connection,
     pub(crate) outcome: Outcome,
     pub(crate) error: Option<ErrorState>,
 }
@@ -445,6 +498,7 @@ impl App {
             elevator: 0,
             run: None,
             unfinished_exits: 0,
+            connection: Connection::default(),
             outcome: Outcome::default(),
             error: None,
         }
@@ -466,6 +520,21 @@ impl App {
     }
 
     pub fn update(&mut self, event: Event) -> Vec<Effect> {
+        let (screen, buttons) = (self.current, self.buttons());
+        let effects = self.handle(event);
+        // 経過の更新でボタンが増減しても、フォーカスは同じボタンに保つ。
+        let updated = self.buttons();
+        if self.current == screen && updated != buttons {
+            let focused = buttons.get(self.focus);
+            let position = |button| updated.iter().position(|b| Some(b) == button);
+            self.focus = position(focused)
+                .or_else(|| position(Some(&Button::Back)))
+                .unwrap_or(0);
+        }
+        effects
+    }
+
+    fn handle(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Key(key) => self.on_key(key),
             Event::Paste(text) => {
@@ -490,16 +559,24 @@ impl App {
                 self.keyboards = keyboards;
                 vec![]
             }
-            Event::Helper(event) => {
-                self.on_helper(event);
-                vec![]
-            }
+            Event::Helper(event) => self.on_helper(event),
             Event::HelperExited {
                 code,
                 ready_seen,
                 done_seen,
+            } => self.on_helper_exited(code, ready_seen, done_seen),
+            Event::Connect {
+                session,
+                device,
+                state,
             } => {
-                self.on_helper_exited(code, ready_seen, done_seen);
+                self.on_connect(session, device, state);
+                vec![]
+            }
+            Event::ConnectFinished { session } => {
+                if session == self.connection.session {
+                    self.connection.is_running = false;
+                }
                 vec![]
             }
         }
@@ -622,6 +699,11 @@ impl App {
             ScreenId::Confirm => vec![Button::Back, Button::WriteOnly],
             ScreenId::Result => {
                 let mut buttons = vec![Button::Back];
+                if self.connection.is_running {
+                    buttons.push(Button::StopConnecting);
+                } else if self.can_connect_again() {
+                    buttons.push(Button::ConnectAgain);
+                }
                 if self.outcome.is_finished && !self.outcome.unwritten().is_empty() {
                     buttons.push(Button::Retry);
                 }
@@ -652,9 +734,16 @@ impl App {
             // 主操作は 1 画面に 1 つなので、ほかに主操作があるときは副にする。
             Button::WriteOnly if self.env.systemd => Role::Secondary,
             Button::WriteOnly if self.may_replace() => Role::Danger,
-            Button::WriteOnly | Button::Retry => Role::Primary,
+            Button::Retry | Button::RestartNow
+                if self.current == ScreenId::Result && self.can_connect_again() =>
+            {
+                Role::Secondary
+            }
+            Button::WriteOnly | Button::Retry | Button::ConnectAgain => Role::Primary,
             Button::RestartNow if self.outcome.unwritten().is_empty() => Role::Primary,
-            Button::RestartNow | Button::Back | Button::ChooseElevator => Role::Secondary,
+            Button::RestartNow | Button::Back | Button::ChooseElevator | Button::StopConnecting => {
+                Role::Secondary
+            }
         }
     }
 
@@ -664,6 +753,120 @@ impl App {
             Some((ServiceResult::StopFailed | ServiceResult::StartFailed, _))
         );
         self.env.systemd && self.outcome.is_finished && (self.outcome.needs_restart || has_failed)
+    }
+
+    // ---- 最初の接続 ----
+
+    /// 対象の全デバイス。アドレス順。
+    pub(crate) fn connection_targets(&self) -> impl Iterator<Item = DeviceId> {
+        self.outcome
+            .successes
+            .iter()
+            .filter(|(_, success)| success.needs_first_connection())
+            .map(|(&id, _)| id)
+    }
+
+    pub(crate) fn connect_state(&self, id: DeviceId) -> ConnectState {
+        let state = self.connection.states.get(&id);
+        state.copied().unwrap_or(ConnectState::Waiting)
+    }
+
+    /// まだ済んでいない対象。
+    pub(crate) fn unconnected(&self) -> Vec<DeviceId> {
+        self.connection_targets()
+            .filter(|&id| !self.connect_state(id).is_done())
+            .collect()
+    }
+
+    fn can_connect_again(&self) -> bool {
+        // systemd がなければ、手動で再起動したかどうかは分からないので、いつでも選べる。
+        let must_restart = self.env.systemd && self.outcome.needs_restart;
+        !self.connection.is_running
+            && self.run.is_none()
+            && !must_restart
+            && !self.unconnected().is_empty()
+    }
+
+    fn start_connecting(&mut self) -> Vec<Effect> {
+        let devices = self.unconnected();
+        if devices.is_empty() {
+            return vec![];
+        }
+        self.connection.session += 1;
+        self.connection.is_running = true;
+        self.connection.has_started = true;
+        self.connection.is_interrupted = false;
+        self.connection.states.retain(|_, state| state.is_done());
+        // 利用者が電源を入れてから選んでいるので、前に調べた結果は当てはまらない。
+        self.outcome.power = None;
+        vec![Effect::Connect {
+            session: self.connection.session,
+            devices,
+        }]
+    }
+
+    fn stop_connecting(&mut self) -> Vec<Effect> {
+        if !self.connection.is_running {
+            return vec![];
+        }
+        self.connection.is_running = false;
+        self.connection.is_interrupted = true;
+        self.connection.states.retain(|_, state| state.is_done());
+        vec![Effect::StopConnecting]
+    }
+
+    fn on_connect(&mut self, session: u32, device: DeviceId, state: ConnectState) {
+        // やめた後に届く経過は、つながっていた場合だけ使う。
+        let is_current = session == self.connection.session;
+        if is_current && (self.connection.is_running || state.is_done()) {
+            self.connection.states.insert(device, state);
+        }
+    }
+
+    /// BlueZ の状態から、ほかの方法でつながったデバイスを済みにする。
+    fn note_connected(&mut self) {
+        // 接続を試した直後は、下位の接続が残っているだけでもつながって見える。
+        let is_unreliable = self.connection.is_running
+            || self.connection.is_interrupted
+            || self.outcome.needs_restart
+            || self.run.is_some();
+        if is_unreliable {
+            return;
+        }
+        for id in self.unconnected() {
+            let device = self.bluez.as_ref().and_then(|b| b.device(id.0, id.1));
+            if device.is_some_and(|d| d.connected) {
+                self.connection.states.insert(id, ConnectState::Connected);
+            }
+        }
+    }
+
+    /// 今することのうち、最初に当てはまるもの。対象がなければ `None`。
+    pub(crate) fn next_step(&self) -> Option<NextStep> {
+        let waiting = self.unconnected();
+        let has = |state| waiting.iter().any(|&id| self.connect_state(id) == state);
+        let must_restart =
+            self.outcome.needs_restart && (self.env.systemd || !self.connection.has_started);
+        let is_power_lost =
+            self.outcome.power == Some(PowerResult::Timeout) || has(ConnectState::PowerOff);
+        Some(if waiting.is_empty() {
+            self.connection_targets().next()?;
+            NextStep::Done
+        } else if must_restart {
+            NextStep::Restart
+        } else if is_power_lost {
+            NextStep::TurnPowerOn
+        } else if self.run.is_some() {
+            NextStep::WaitForHelper
+        } else if self.connection.is_running {
+            let find = |state| waiting.iter().find(|&&id| self.connect_state(id) == state);
+            let current = find(ConnectState::Connecting).or_else(|| find(ConnectState::Waiting));
+            NextStep::TurnDevicesOn(*current.unwrap_or(&waiting[0]), waiting.len())
+        } else if has(ConnectState::Unavailable) {
+            NextStep::ConnectManually
+        } else {
+            NextStep::ConnectAgain
+        })
     }
 
     // ---- 画面の移動 ----
@@ -706,22 +909,28 @@ impl App {
         {
             return vec![];
         }
-        if let Some(scroll) = self.guide {
-            return self.on_guide_key(key.code, scroll);
-        }
-        self.notice = None;
-
+        let previous = self.notice.take();
         let is_typing = self.current == ScreenId::Location
             && self.location().pending.is_none()
-            && self.is_input_focused();
-        match key.code {
-            // Windows のファイル名に ? は使えないので、入力欄でも取得手順を開く。
-            KeyCode::Char('?') => {
-                self.guide = Some(0);
+            && self.is_input_focused()
+            && self.guide.is_none();
+        if key.code == KeyCode::Char('q') && !is_typing {
+            // 閉じると失われるものがあれば、1 回目は知らせるだけにする。
+            let is_pending = self.outcome.needs_restart || !self.unconnected().is_empty();
+            if is_pending && previous != Some(Notice::QuitPending) {
+                self.notice = Some(Notice::QuitPending);
                 return vec![];
             }
-            KeyCode::Char('q') if !is_typing => return vec![Effect::Quit],
-            _ => {}
+            return vec![Effect::Quit];
+        }
+        if let Some(scroll) = self.guide {
+            self.on_guide_key(key.code, scroll);
+            return vec![];
+        }
+        // Windows のファイル名に ? は使えないので、入力欄でも取得手順を開く。
+        if key.code == KeyCode::Char('?') {
+            self.guide = Some(0);
+            return vec![];
         }
 
         match self.current {
@@ -741,13 +950,11 @@ impl App {
         vec![]
     }
 
-    fn on_guide_key(&mut self, code: KeyCode, scroll: usize) -> Vec<Effect> {
-        match code {
-            KeyCode::Char('q') => return vec![Effect::Quit],
-            KeyCode::Char('?') | KeyCode::Esc => self.guide = None,
-            code => self.guide = Some(self.scrolled(code, scroll).unwrap_or(scroll)),
-        }
-        vec![]
+    fn on_guide_key(&mut self, code: KeyCode, scroll: usize) {
+        self.guide = match code {
+            KeyCode::Char('?') | KeyCode::Esc => None,
+            code => Some(self.scrolled(code, scroll).unwrap_or(scroll)),
+        };
     }
 
     /// スクロールのキーなら、新しい位置。
@@ -893,6 +1100,10 @@ impl App {
                 ScreenId::Confirm => self.enter(ScreenId::Devices),
                 ScreenId::Result => {
                     self.enter(ScreenId::Devices);
+                    let waiting = self.unconnected().len();
+                    if waiting > 0 {
+                        self.notice = Some(Notice::ConnectPending(waiting));
+                    }
                     return vec![Effect::QueryBluez];
                 }
                 ScreenId::Error => {
@@ -922,6 +1133,8 @@ impl App {
                 self.elevator = (self.elevator + 1) % self.env.elevators.len().max(1);
                 self.focus = 0;
             }
+            Button::ConnectAgain => return self.start_connecting(),
+            Button::StopConnecting => return self.stop_connecting(),
             Button::Retry if self.current == ScreenId::Result => return self.retry_unwritten(),
             Button::Retry => {
                 if let Some(error) = self.error.take() {
@@ -1004,6 +1217,7 @@ impl App {
             }
         }
         self.bluez = state;
+        self.note_connected();
         // 確認している内容が変わったら、読み直さずに実行されないよう初期選択に戻す。
         if self.current == ScreenId::Confirm && statuses(self) != before {
             self.focus = 0;
@@ -1055,7 +1269,10 @@ impl App {
             received: BTreeSet::new(),
         });
         self.enter(ScreenId::Writing);
-        vec![Effect::RunHelper { elevator, request }]
+        // BlueZ への操作が重ならないよう、接続をやめてから起動する。
+        let mut effects = self.stop_connecting();
+        effects.push(Effect::RunHelper { elevator, request });
+        effects
     }
 
     fn fail_run(&mut self, failure: Failure) {
@@ -1097,6 +1314,8 @@ impl App {
         if written.is_written() {
             let success = Success { result, services };
             self.outcome.successes.insert(id, success);
+            // 書き直したら、対象かどうかも、済んだかどうかも決め直す。
+            self.connection.states.remove(&id);
             self.known_paired.insert(id);
             self.outcome.needs_restart = true;
         }
@@ -1107,8 +1326,10 @@ impl App {
         self.outcome.devices.insert(id, written);
     }
 
-    fn on_helper(&mut self, event: HelperEvent) {
-        let Some(run) = &mut self.run else { return };
+    fn on_helper(&mut self, event: HelperEvent) -> Vec<Effect> {
+        let Some(run) = &mut self.run else {
+            return vec![];
+        };
         match event {
             HelperEvent::Ready { version } if version == protocol::VERSION => {
                 run.is_authenticated = true;
@@ -1171,16 +1392,26 @@ impl App {
                     Some(entry) => entry.1 = result,
                     None => reconnect.push((address, result)),
                 }
+                if result == ReconnectResult::Connected {
+                    let targets: Vec<DeviceId> = self.connection_targets().collect();
+                    for id in targets.into_iter().filter(|id| id.1 == address) {
+                        self.connection.states.insert(id, ConnectState::Connected);
+                    }
+                }
             }
             HelperEvent::Done => {
                 self.unfinished_exits += 1;
-                self.finish_run();
+                return self.finish_run();
             }
         }
+        vec![]
     }
 
-    fn finish_run(&mut self) {
-        let Some(run) = self.run.take() else { return };
+    /// 補助コマンドの処理を終える。再起動に成功していれば、最初の接続を始める。
+    fn finish_run(&mut self) -> Vec<Effect> {
+        let Some(run) = self.run.take() else {
+            return vec![];
+        };
         self.outcome.is_finished = true;
         if let Request::Write { devices, .. } = &run.request {
             // 結果が届かなかったデバイスは、書けなかったものとして扱う。
@@ -1194,19 +1425,31 @@ impl App {
         if self.current == ScreenId::Writing {
             self.enter(ScreenId::Result);
         }
+        let is_restarted = matches!(self.outcome.service, Some((ServiceResult::Restarted, _)));
+        if is_restarted && self.outcome.power != Some(PowerResult::Timeout) {
+            return self.start_connecting();
+        }
+        vec![]
     }
 
-    fn on_helper_exited(&mut self, code: Option<i32>, ready_seen: bool, done_seen: bool) {
+    fn on_helper_exited(
+        &mut self,
+        code: Option<i32>,
+        ready_seen: bool,
+        done_seen: bool,
+    ) -> Vec<Effect> {
         // 前の補助コマンドの通知は、次を始めた後に届くことがある。取り違えると、動作中の
         // ものを終わったことにしてしまう。前のものは必ず ready を返しているので、
         // 認証に失敗した今回の通知とは区別できる。
         if ready_seen && self.unfinished_exits > 0 {
             self.unfinished_exits -= 1;
-            return;
+            return vec![];
         }
-        let Some(run) = &self.run else { return };
+        let Some(run) = &self.run else {
+            return vec![];
+        };
         if done_seen {
-            self.finish_run();
+            return self.finish_run();
         } else if !ready_seen {
             // 鍵は ready の後に渡すので、何も書かれていない。
             let can_cancel = matches!(self.elevator(), Some(Elevator::Pkexec | Elevator::Sandbox));
@@ -1230,8 +1473,9 @@ impl App {
         } else {
             // 結果は既に見せているので、消さずに知らせる。
             self.outcome.has_died = true;
-            self.finish_run();
+            return self.finish_run();
         }
+        vec![]
     }
 
     /// 書けなかったデバイスだけを選び直す。
@@ -1581,8 +1825,9 @@ mod tests {
         );
         assert_eq!(app.buttons(), [Button::Back], "done までは選べない");
         helper(&mut app, vec![HelperEvent::Done]);
-        assert_eq!(app.buttons(), [Button::Back, Button::Retry]);
-        press(&mut app, &[Right, Enter]);
+        let stop = Button::StopConnecting;
+        assert_eq!(app.buttons(), [Button::Back, stop, Button::Retry]);
+        press(&mut app, &[Right, Right, Enter]);
         assert_eq!(app.screen(), ScreenId::Devices);
         assert_eq!(app.selected(), [(ADAPTER, addr(2))]);
         assert_eq!(app.outcome.written_count(), 1, "成功した結果は残る");
@@ -1603,7 +1848,7 @@ mod tests {
                 HelperEvent::Done,
             ],
         );
-        press(&mut app, &[Right, Enter]);
+        press(&mut app, &[Right, Right, Enter]);
         assert_eq!(app.screen(), ScreenId::Confirm);
         assert_eq!(app.selected(), [(ADAPTER, addr(1))]);
         // 問い合わせで登録が見えなくても、置き換えとして送る。
@@ -1611,7 +1856,7 @@ mod tests {
         let effects = press(&mut app, &[Right, Enter]);
         assert!(matches!(
             &effects[..],
-            [Effect::RunHelper { request: Request::Write { devices, .. }, .. }]
+            [Effect::StopConnecting, Effect::RunHelper { request: Request::Write { devices, .. }, .. }]
                 if devices.len() == 1 && devices[0].replace
         ));
     }
@@ -1660,7 +1905,7 @@ mod tests {
             vec![READY, service(ServiceResult::Restarted), HelperEvent::Done],
         );
         assert_eq!(app.outcome.written_count(), 2);
-        assert_eq!(app.buttons(), [Button::Back]);
+        assert_eq!(app.buttons(), [Button::Back, Button::StopConnecting]);
     }
 
     const DONE_EXIT: (Option<i32>, bool, bool) = (Some(0), true, true);
@@ -1702,7 +1947,7 @@ mod tests {
             exits(&mut app, DONE_EXIT);
             assert_eq!(app.outcome.service, Some((ServiceResult::Restarted, false)));
             assert_eq!(app.outcome.written_count(), 2);
-            assert_eq!(app.buttons(), [Button::Back]);
+            assert_eq!(app.buttons(), [Button::Back, Button::StopConnecting]);
         }
     }
 
@@ -1850,7 +2095,287 @@ mod tests {
             vec![READY, service(ServiceResult::Restarted), HelperEvent::Done],
         );
         assert!(!app.outcome.needs_restart);
-        assert_eq!(app.buttons(), [Button::Back, Button::Retry]);
+        let stop = Button::StopConnecting;
+        assert_eq!(app.buttons(), [Button::Back, stop, Button::Retry]);
+    }
+
+    fn id(last: u8) -> DeviceId {
+        (ADAPTER, addr(last))
+    }
+
+    fn connect(app: &mut App, session: u32, last: u8, state: ConnectState) {
+        app.update(Event::Connect {
+            session,
+            device: id(last),
+            state,
+        });
+    }
+
+    fn power(result: PowerResult) -> HelperEvent {
+        HelperEvent::Power { result }
+    }
+
+    /// 1 番は新規、2 番は `services` の置き換え。`result` の後、`done` の直前まで。
+    fn written(services: ServicesResult, result: ServiceResult) -> App {
+        let (mut app, _) = writing();
+        let replaced = HelperEvent::Device {
+            adapter: ADAPTER,
+            address: addr(2),
+            result: DeviceResult::Replaced,
+            backup: None,
+            services: Some(services),
+        };
+        let created = device_event(1, DeviceResult::Created);
+        helper(&mut app, vec![READY, created, replaced, service(result)]);
+        app
+    }
+
+    fn done(app: &mut App) -> Vec<Effect> {
+        app.update(Event::Helper(HelperEvent::Done))
+    }
+
+    fn connecting(session: u32, devices: &[u8]) -> Effect {
+        let devices = devices.iter().map(|&last| id(last)).collect();
+        Effect::Connect { session, devices }
+    }
+
+    #[test]
+    fn connecting_starts_after_done_for_devices_without_services() {
+        for (services, targets) in [
+            (ServicesResult::Kept, &[1][..]),
+            (ServicesResult::None, &[1, 2]),
+            (ServicesResult::DroppedInvalid, &[1, 2]),
+            (ServicesResult::DroppedKind, &[1, 2]),
+        ] {
+            let mut app = written(services, ServiceResult::Restarted);
+            assert!(!app.connection.is_running, "done の前には始めない");
+            assert_eq!(app.next_step(), Some(NextStep::WaitForHelper));
+            assert_eq!(done(&mut app), [connecting(1, targets)]);
+            exits(&mut app, DONE_EXIT);
+            assert_eq!(app.buttons(), [Button::Back, Button::StopConnecting]);
+            let step = NextStep::TurnDevicesOn(id(1), targets.len());
+            assert_eq!(app.next_step(), Some(step));
+        }
+        // done を返さずに終わっても、再起動に成功していれば始める。
+        let mut app = written(ServicesResult::Kept, ServiceResult::Restarted);
+        let effects = app.update(exited(Some(137), true, false));
+        assert_eq!(effects, [connecting(1, &[1])]);
+    }
+
+    #[test]
+    fn connecting_waits_for_a_restart_and_the_power() {
+        for result in [
+            ServiceResult::Skipped,
+            ServiceResult::StopFailed,
+            ServiceResult::StartFailed,
+        ] {
+            let mut app = written(ServicesResult::Kept, result);
+            assert_eq!(done(&mut app), [], "{result:?}");
+            let can_connect = app.buttons().contains(&Button::ConnectAgain);
+            // 停止に失敗しても、その後の再起動には成功している。
+            assert_eq!(can_connect, result == ServiceResult::StopFailed);
+        }
+        let mut app = written(ServicesResult::Kept, ServiceResult::Restarted);
+        helper(&mut app, vec![power(PowerResult::Timeout)]);
+        assert_eq!(done(&mut app), []);
+        assert_eq!(app.next_step(), Some(NextStep::TurnPowerOn));
+        assert_eq!(app.buttons(), [Button::Back, Button::ConnectAgain]);
+        // もう一度接続するのに、認証は要らない。
+        assert_eq!(press(&mut app, &[Right, Enter]), [connecting(1, &[1])]);
+        assert_eq!(app.focus, 0, "消えたボタンから［戻る］に移る");
+    }
+
+    #[test]
+    fn connecting_follows_a_later_restart_and_skips_what_is_done() {
+        let mut app = written(ServicesResult::None, ServiceResult::Skipped);
+        assert_eq!(done(&mut app), []);
+        exits(&mut app, DONE_EXIT);
+        assert_eq!(app.next_step(), Some(NextStep::Restart));
+        press(&mut app, &[Right, Enter]);
+        let reconnected = HelperEvent::Reconnect {
+            address: addr(2),
+            result: ReconnectResult::Connected,
+        };
+        let restarted = service(ServiceResult::Restarted);
+        helper(&mut app, vec![READY, restarted.clone(), reconnected]);
+        assert_eq!(done(&mut app), [connecting(1, &[1])], "2 番は済み");
+        exits(&mut app, DONE_EXIT);
+        connect(&mut app, 1, 1, ConnectState::Ready);
+        app.update(Event::ConnectFinished { session: 1 });
+        assert_eq!(app.next_step(), Some(NextStep::Done));
+        assert_eq!(app.buttons(), [Button::Back]);
+
+        // 書き直すと、済んだかどうかを決め直す。
+        press(&mut app, &[Esc]);
+        assert_eq!(app.notice, None);
+        press(&mut app, &[Enter, Right, Enter]);
+        let again = device_event(1, DeviceResult::Created);
+        helper(&mut app, vec![READY, again, restarted]);
+        assert_eq!(done(&mut app), [connecting(2, &[1])]);
+    }
+
+    #[test]
+    fn progress_from_an_older_session_is_ignored() {
+        let mut app = written(ServicesResult::None, ServiceResult::Restarted);
+        done(&mut app);
+        exits(&mut app, DONE_EXIT);
+        connect(&mut app, 1, 1, ConnectState::Connecting);
+        assert_eq!(press(&mut app, &[Right, Enter]), [Effect::StopConnecting]);
+        assert_eq!(app.connect_state(id(1)), ConnectState::Waiting);
+        assert_eq!(app.next_step(), Some(NextStep::ConnectAgain));
+        connect(&mut app, 1, 1, ConnectState::Connecting);
+        assert_eq!(app.connect_state(id(1)), ConnectState::Waiting);
+        assert_eq!(press(&mut app, &[Right, Enter]), [connecting(2, &[1, 2])]);
+        connect(&mut app, 1, 1, ConnectState::Connected);
+        app.update(Event::ConnectFinished { session: 1 });
+        assert_eq!(app.connect_state(id(1)), ConnectState::Waiting);
+        assert!(app.connection.is_running);
+        connect(&mut app, 2, 1, ConnectState::Failed);
+        connect(&mut app, 2, 2, ConnectState::Unavailable);
+        app.update(Event::ConnectFinished { session: 2 });
+        assert_eq!(app.next_step(), Some(NextStep::ConnectManually));
+    }
+
+    #[test]
+    fn writing_stops_connecting_first() {
+        let mut app = written(ServicesResult::None, ServiceResult::Restarted);
+        done(&mut app);
+        exits(&mut app, DONE_EXIT);
+        press(&mut app, &[Esc]);
+        assert_eq!(app.notice, Some(Notice::ConnectPending(2)));
+        assert!(app.connection.is_running, "画面を離れても続ける");
+        let effects = press(&mut app, &[Enter, Right, Enter]);
+        assert!(matches!(
+            effects[..],
+            [Effect::StopConnecting, Effect::RunHelper { .. }]
+        ));
+        // 認証を取り消しても、自動では再開しない。
+        app.update(exited(Some(126), false, false));
+        assert!(press(&mut app, &[Esc, Esc, KeyCode::Char('r')]).is_empty());
+        assert_eq!(app.buttons(), [Button::Back, Button::ConnectAgain]);
+    }
+
+    #[test]
+    fn a_connection_made_elsewhere_counts_when_it_can_be_trusted() {
+        let connected = || {
+            let mut state = bluez(&[1, 2]).unwrap();
+            state.devices[0].connected = true;
+            Event::Bluez(Some(state))
+        };
+        let state = |app: &App| app.connect_state(id(1));
+        let mut app = written(ServicesResult::None, ServiceResult::Skipped);
+        done(&mut app);
+        exits(&mut app, DONE_EXIT);
+        app.update(connected());
+        assert_eq!(state(&app), ConnectState::Waiting, "再起動がまだ必要");
+
+        let mut app = written(ServicesResult::None, ServiceResult::Restarted);
+        done(&mut app);
+        exits(&mut app, DONE_EXIT);
+        app.update(connected());
+        assert_eq!(state(&app), ConnectState::Waiting, "接続を試している");
+        press(&mut app, &[Right, Enter]);
+        app.update(connected());
+        assert_eq!(state(&app), ConnectState::Waiting, "途中でやめた");
+        press(&mut app, &[Right, Enter]);
+        connect(&mut app, 2, 1, ConnectState::Failed);
+        app.update(Event::ConnectFinished { session: 2 });
+        app.update(connected());
+        assert_eq!(state(&app), ConnectState::Connected);
+        assert_eq!(app.unconnected(), [id(2)]);
+    }
+
+    #[test]
+    fn without_systemd_connecting_is_offered_after_a_manual_restart() {
+        let mut app = written(ServicesResult::Kept, ServiceResult::Skipped);
+        app.env.systemd = false;
+        assert_eq!(done(&mut app), []);
+        exits(&mut app, DONE_EXIT);
+        assert_eq!(app.next_step(), Some(NextStep::Restart));
+        assert_eq!(app.buttons(), [Button::Back, Button::ConnectAgain]);
+        assert_eq!(press(&mut app, &[Right, Enter]), [connecting(1, &[1])]);
+        app.update(Event::ConnectFinished { session: 1 });
+        assert_eq!(app.next_step(), Some(NextStep::ConnectAgain));
+    }
+
+    #[test]
+    fn there_is_one_primary_button_and_the_focus_follows_its_button() {
+        let (mut app, _) = writing();
+        helper(
+            &mut app,
+            vec![
+                READY,
+                device_event(1, DeviceResult::Created),
+                device_event(2, DeviceResult::Failed),
+                service(ServiceResult::StopFailed),
+                HelperEvent::Done,
+            ],
+        );
+        exits(&mut app, DONE_EXIT);
+        let buttons = app.buttons();
+        assert_eq!(
+            buttons,
+            [
+                Button::Back,
+                Button::ConnectAgain,
+                Button::Retry,
+                Button::RestartNow
+            ]
+        );
+        let is_primary = |b: &&Button| app.button_role(**b) == Role::Primary;
+        let primary: Vec<_> = buttons.iter().filter(is_primary).collect();
+        assert_eq!(primary, [&Button::ConnectAgain]);
+
+        press(&mut app, &[Right, Enter, Right, Right]);
+        assert_eq!(app.buttons()[app.focus], Button::Retry);
+        connect(&mut app, 1, 1, ConnectState::Connected);
+        app.update(Event::ConnectFinished { session: 1 });
+        assert_eq!(app.buttons()[app.focus], Button::Retry);
+        assert_eq!(app.focus, 1);
+    }
+
+    #[test]
+    fn quitting_needs_a_second_press_while_something_is_left() {
+        let q = KeyCode::Char('q');
+        let unfinished = || {
+            let mut app = written(ServicesResult::Kept, ServiceResult::Skipped);
+            done(&mut app);
+            exits(&mut app, DONE_EXIT);
+            app
+        };
+        // 結果、一覧、確認、取得手順、場所の指定。
+        for path in [
+            &[][..],
+            &[Esc],
+            &[Esc, Enter],
+            &[KeyCode::Char('?')],
+            &[Esc, Esc],
+            &[Esc, Esc, Esc],
+        ] {
+            let mut app = unfinished();
+            press(&mut app, path);
+            let screen = app.screen();
+            assert!(press(&mut app, &[q]).is_empty(), "{screen:?}");
+            assert_eq!(app.notice, Some(Notice::QuitPending));
+            assert_eq!(app.screen(), screen);
+            // ほかのキーで取り消す。
+            press(&mut app, &[KeyCode::PageUp]);
+            assert_eq!(app.notice, None);
+            assert!(press(&mut app, &[q]).is_empty());
+            assert_eq!(press(&mut app, &[q]), [Effect::Quit], "{screen:?}");
+        }
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(unfinished().update(Event::Key(ctrl_c)), [Effect::Quit]);
+
+        // 全台が済めば、1 回で終了する。
+        let mut app = written(ServicesResult::Kept, ServiceResult::Restarted);
+        done(&mut app);
+        exits(&mut app, DONE_EXIT);
+        assert!(press(&mut app, &[q]).is_empty());
+        connect(&mut app, 1, 1, ConnectState::Connected);
+        app.update(Event::ConnectFinished { session: 1 });
+        press(&mut app, &[Esc]);
+        assert_eq!(press(&mut app, &[q]), [Effect::Quit]);
     }
 
     #[test]

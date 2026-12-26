@@ -136,7 +136,12 @@ fn event_loop(mut app: App, config: Config, sandbox: Option<PathBuf>) -> std::io
                         // 認証を取り消す Ctrl+C は、このアプリにも届く。終了はしない。
                         is_interrupted.store(false, Ordering::Relaxed);
                     }
-                    Effect::Quit => return Ok(()),
+                    Effect::Connect { session, devices } => worker.connect(session, devices),
+                    Effect::StopConnecting => worker.stop_connecting(),
+                    Effect::Quit => {
+                        worker.finish();
+                        return Ok(());
+                    }
                 }
             }
             if has_exited {
@@ -145,6 +150,7 @@ fn event_loop(mut app: App, config: Config, sandbox: Option<PathBuf>) -> std::io
             }
         }
     }
+    worker.finish();
     Ok(())
 }
 

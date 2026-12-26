@@ -108,13 +108,75 @@ pub fn named_device(lang: Lang, name: Option<&str>, address: BdAddr) -> String {
     format!("{}  {address}", device_name(lang, name))
 }
 
-/// `Example Mouse  0A:1B:2C:00:00:02: 接続しました`
-pub fn device_state(lang: Lang, name: Option<&str>, address: BdAddr, state: TextId) -> String {
-    format!(
-        "{}: {}",
-        named_device(lang, name, address),
-        text(lang, state)
-    )
+/// 1 行に収めるための、名前の表示幅の上限。全体は、画面の下の一覧に出す。
+pub const NAME_LIMIT: usize = 40;
+
+/// 1 行に収める行で使う名前。長ければ `..` で終わるように切る。
+pub fn short_name(lang: Lang, name: Option<&str>) -> String {
+    truncate(&device_name(lang, name), NAME_LIMIT)
+}
+
+/// `置き換え: A、B、ほか 3 台`。`columns` 桁に収まる分だけを並べる。
+///
+/// 1 台目は必ず出す。`label` がなければ、名前だけを並べる。
+pub fn names_line(lang: Lang, label: Option<TextId>, names: &[String], columns: usize) -> String {
+    let build = |count: usize| {
+        let mut parts = names[..count].to_vec();
+        if count < names.len() {
+            let others = (names.len() - count).to_string();
+            parts.push(fill(lang, TextId::OtherDevices, &[&others]));
+        }
+        let list = join(lang, &parts);
+        label.map_or_else(|| list.clone(), |label| label_value(lang, label, &list))
+    };
+    (1..=names.len())
+        .rev()
+        .map(build)
+        .find(|line| width(line) <= columns)
+        .unwrap_or_else(|| build(names.len().min(1)))
+}
+
+/// `- Example Mouse: 接続しました`。1 行に収まるよう、名前を切る。
+///
+/// 名前だけで区別できなければ、アドレスを添える。
+pub fn state_row(lang: Lang, name: Option<&str>, address: Option<BdAddr>, state: TextId) -> String {
+    const NAME_WITH_ADDRESS: usize = 21;
+    let name = device_name(lang, name);
+    let name = match address {
+        Some(address) => format!("{}  {address}", truncate(&name, NAME_WITH_ADDRESS)),
+        None => truncate(&name, NAME_LIMIT),
+    };
+    format!("- {name}: {}", text(lang, state))
+}
+
+/// `「A」「B」を使用中です。`。名前の分からないものは省く。
+pub fn keyboards_in_use(lang: Lang, names: &[&str]) -> String {
+    let quoted: Vec<String> = names
+        .iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| short_name(lang, Some(name)))
+        .map(|name| match lang {
+            Lang::Ja => format!("「{name}」"),
+            Lang::En => format!("\"{name}\""),
+        })
+        .collect();
+    if quoted.is_empty() {
+        return text(lang, TextId::KeyboardUnnamed).to_owned();
+    }
+    let names = match lang {
+        Lang::Ja => quoted.concat(),
+        Lang::En => quoted.join(", "),
+    };
+    fill(lang, TextId::KeyboardNamed, &[&names])
+}
+
+/// 続けて読む文をつなぐ。
+pub fn sentences<S: AsRef<str>>(lang: Lang, parts: &[S]) -> String {
+    let parts: Vec<&str> = parts.iter().map(AsRef::as_ref).collect();
+    parts.join(match lang {
+        Lang::Ja => "",
+        Lang::En => " ",
+    })
 }
 
 /// `対象: Example Mouse、Example Keyboard`

@@ -139,7 +139,6 @@ pub(super) fn page(app: &App, mut w: Writer) -> Page {
     }
     page.keys
         .extend([("?", TextId::KeyGuide), ("q", TextId::KeyQuit)]);
-    page.set_notice(app);
     page
 }
 

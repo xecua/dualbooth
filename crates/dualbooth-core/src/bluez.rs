@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::command;
+use crate::command::{self, Ended};
 use crate::model::{BdAddr, clean_name};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -66,6 +67,21 @@ impl BluezState {
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// `Connect` は、デバイスが応答しないと長くかかる。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// `Connect` が成功しなかった理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectError {
+    /// サービスの一覧は調べられたが、PC から始める種類の接続がない。
+    NoMoreProfiles,
+    /// デバイスが鍵を持っていないか、合わない。
+    KeyMissing,
+    /// 上限までに終わらなかった。
+    TimedOut,
+    /// やめる指示があった。
+    Cancelled,
+    /// そのほか。電源が入っていない場合も含む。
+    Other,
+}
 
 /// `busctl` の起動。プロセスを待つ上限は呼び出し側が決める。
 #[derive(Debug, Clone)]
@@ -134,6 +150,49 @@ impl Busctl {
             "Connect",
         ]);
         command::run(&mut command, limit, false).is_some_and(|f| f.status.success())
+    }
+
+    /// 失敗の種類が分かり、途中でやめられる `connect`。
+    pub fn try_connect(
+        &self,
+        device_path: &str,
+        limit: Duration,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), ConnectError> {
+        let mut command = self.device_call("--timeout=25", device_path, "Connect");
+        match command::run_until(&mut command, limit, is_cancelled) {
+            Ended::Finished { status, .. } if status.success() => Ok(()),
+            Ended::Finished { stderr, .. } => Err(connect_error(&stderr)),
+            Ended::Cancelled => Err(ConnectError::Cancelled),
+            Ended::TimedOut => Err(ConnectError::TimedOut),
+            Ended::NotStarted => Err(ConnectError::Other),
+        }
+    }
+
+    /// 接続を切る。応答前の `Connect` も取り消す。
+    pub fn disconnect(&self, device_path: &str, limit: Duration) -> bool {
+        let mut command = self.device_call("--timeout=5", device_path, "Disconnect");
+        command::run(&mut command, limit, false).is_some_and(|f| f.status.success())
+    }
+
+    fn device_call(&self, timeout: &str, device_path: &str, method: &str) -> Command {
+        let mut command = command::isolated(&self.program);
+        command.args(["--system", "--auto-start=no", timeout]);
+        command.args(["call", "org.bluez", device_path, "org.bluez.Device1"]);
+        command.arg(method);
+        command
+    }
+}
+
+/// `busctl` は、D-Bus のエラーの文を標準エラーに出す。
+fn connect_error(stderr: &[u8]) -> ConnectError {
+    let message = String::from_utf8_lossy(stderr);
+    if message.contains("No more profiles to connect to") {
+        ConnectError::NoMoreProfiles
+    } else if message.contains("connection-key-missing") {
+        ConnectError::KeyMissing
+    } else {
+        ConnectError::Other
     }
 }
 

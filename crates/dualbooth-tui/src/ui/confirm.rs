@@ -4,7 +4,7 @@ use dualbooth_core::{BdAddr, LinuxStatus};
 use ratatui::style::Style;
 
 use super::page::{Page, Writer};
-use crate::app::App;
+use crate::app::{App, DeviceId};
 use crate::format::{self, width};
 use crate::text::TextId;
 
@@ -12,39 +12,32 @@ pub(super) fn page(app: &App, mut w: Writer) -> Page {
     let lang = w.lang;
     let selected = app.selected();
 
-    // 件数が多くても先に目に入るよう、影響を一覧より前に置く。
+    // 80×24 の 1 画面目に入るよう、先に知らないと困る順に置き、注意は対象ごとにまとめる。
     let statuses: Vec<LinuxStatus> = selected.iter().map(|&id| app.status(id)).collect();
-    w.heading(&format::plan_summary(lang, &statuses));
-    w.heading(w.text(TextId::HeadingNotes));
+    w.styled(0, &format::plan_summary(lang, &statuses), w.theme.heading());
+    names(app, &selected, &mut w);
+    let mut premises = vec![w.text(TextId::ChooseWorkingInWindows)];
     if app.may_replace() {
-        w.warning(w.text(TextId::ReplaceLoses));
-        w.note(TextId::KeepsServices);
+        premises.push(w.text(TextId::RepairedInLinux));
+    }
+    w.warning(&format::sentences(lang, &premises));
+    if let Some(path) = &app.env.untrusted_helper {
+        w.warning(w.text(TextId::UntrustedHelperNote));
+        let path = path.to_string_lossy();
+        w.command(&format::label_value(lang, TextId::UntrustedHelper, &path));
+    }
+    if app.env.systemd {
+        keyboards(app, &mut w);
+    }
+    if app.may_replace() {
+        let losses = [TextId::ReplaceLoses, TextId::KeepsServices].map(|id| w.text(id));
+        w.warning(&format::sentences(lang, &losses));
     }
     w.note(TextId::WillTrust);
     if app.env.systemd {
         w.note(TextId::WillDisconnectAll);
-        for keyboard in &app.keyboards {
-            let name = format::display_name(&keyboard.name);
-            let line = if name.is_empty() {
-                w.text(TextId::KeyboardUnnamed).to_owned()
-            } else {
-                format::fill(lang, TextId::KeyboardNamed, &[&name])
-            };
-            w.warning(&line);
-        }
-        if !app.keyboards.is_empty() {
-            w.styled(2, w.text(TextId::KeyboardInUse), Style::new());
-        }
-        if app.is_keyboard_selected() {
-            w.warning(w.text(TextId::KeyboardIsTarget));
-        }
     } else {
         w.warning(w.text(TextId::NoSystemd));
-    }
-    if let Some(path) = &app.env.untrusted_helper {
-        let path = path.to_string_lossy();
-        w.warning(&format::label_value(lang, TextId::UntrustedHelper, &path));
-        w.styled(2, w.text(TextId::UntrustedHelperNote), Style::new());
     }
 
     w.heading(&format::heading_count(
@@ -89,4 +82,37 @@ pub(super) fn page(app: &App, mut w: Writer) -> Page {
         }
     }
     Page::with_buttons(app, TextId::TitleConfirm, w)
+}
+
+/// 対象の名前を、置き換えと新規に分けて 1 行ずつ並べる。全台は下の一覧に出す。
+fn names(app: &App, selected: &[DeviceId], w: &mut Writer) {
+    for (status, label) in [
+        (LinuxStatus::Paired, TextId::NamesReplace),
+        (LinuxStatus::Unknown, TextId::NamesReplaceIfExists),
+        (LinuxStatus::NotPaired, TextId::NamesCreate),
+    ] {
+        let names: Vec<String> = selected
+            .iter()
+            .filter(|&&id| app.status(id) == status)
+            .map(|&id| format::short_name(w.lang, app.name(id)))
+            .collect();
+        if !names.is_empty() {
+            let line = format::names_line(w.lang, Some(label), &names, w.columns);
+            w.styled(0, &line, Style::new());
+        }
+    }
+}
+
+/// 使用中のキーボードは、再起動してつながり直すまで使えない。
+fn keyboards(app: &App, w: &mut Writer) {
+    if app.keyboards.is_empty() {
+        return;
+    }
+    let names: Vec<&str> = app.keyboards.iter().map(|k| k.name.as_str()).collect();
+    let in_use = format::keyboards_in_use(w.lang, &names);
+    let effect = w.text(TextId::KeyboardInUse);
+    w.warning(&format::sentences(w.lang, &[in_use.as_str(), effect]));
+    if app.is_keyboard_selected() {
+        w.warning(w.text(TextId::KeyboardIsTarget));
+    }
 }

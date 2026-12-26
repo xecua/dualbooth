@@ -129,6 +129,7 @@ impl Sandbox {
         let mut objects = Vec::new();
         let mut set_power = String::new();
         let mut set_connected = String::new();
+        let mut set_disconnected = String::new();
         let mut power_all = String::new();
         let mut disconnect_all = String::new();
         for (i, (address, powered)) in state.adapters.iter().enumerate() {
@@ -161,6 +162,7 @@ impl Sandbox {
                 quote(&head)
             ));
             set_connected += &format!("*\" {path} \"*) put connected{i} 1 ;;\n");
+            set_disconnected += &format!("*\" {path} \"*) put connected{i} 0 ;;\n");
             disconnect_all += &format!("put connected{i} 0\n");
         }
 
@@ -216,6 +218,11 @@ if [ "$v" -gt 0 ]; then
 fi
 case "$*" in
 {set_connected}*) exit 1 ;;
+esac
+;;
+*" Disconnect")
+case "$*" in
+{set_disconnected}*) exit 1 ;;
 esac
 ;;
 *) exit 1 ;;
@@ -359,6 +366,9 @@ mod tests {
         assert!(!connect() && connect(), "1 回失敗してから成功する");
         let (_, json) = poll();
         assert!(json.contains(connected) && json.contains(powered));
+        let path = "/org/bluez/hci0/dev_0A_1B_2C_00_00_02";
+        assert!(run(&sandbox, "busctl", &["call", path, "x", "Disconnect"]).0);
+        assert!(!poll().1.contains(connected));
         assert_eq!(
             sandbox.calls("systemctl"),
             ["stop bluetooth.service", "restart bluetooth.service"]

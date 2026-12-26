@@ -4,13 +4,14 @@ Windows と Linux のデュアルブート環境で、同じ Bluetooth デバイ
 
 - Classic と BLE に対応しています。BLE は実験的な対応です。
 - Windows 側には何も書き込みません。
+- 書き込んだデバイスへの最初の接続も、アプリが行います。デバイスの電源を入れて、画面の案内に従ってください。
 - 既にあるペアリングを置き換えるときは、元の設定をバックアップし、元に戻すコマンドを表示します。
 
 ## 必要なもの
 
 - BlueZ を使っている Linux（BlueZ 5.87 の形式に合わせています）
 - `pkexec`、`run0`、`sudo`、`doas` のどれか
-- 自動で再起動し、つなぎ直すには systemd（`systemctl` と `busctl`）。ない環境では、書き込みの後に手動で bluetooth サービスを再起動します。
+- 自動で再起動し、つなぎ直すには systemd（`systemctl` と `busctl`）。ない環境では、書き込みの後に手動で bluetooth サービスを再起動します。`busctl` もなければ、最初の接続はデスクトップの Bluetooth 設定から行います。
 
 ## ビルドと起動
 
@@ -21,7 +22,9 @@ target/debug/dualbooth-tui
 
 接続情報の入手方法（C ドライブ、SYSTEM ハイブのファイル、.reg ファイル）を選ぶと、手順を画面で確かめられます（`?` キー）。
 
-アプリ本体は一般ユーザーの権限で動きます。`/var/lib/bluetooth` への書き込みとサービスの再起動だけを、補助コマンド `dualbooth-helper` が管理者の権限で行います。補助コマンドは `/usr/libexec/dualbooth/dualbooth-helper` にあればそれを使い、なければ `dualbooth-tui` と同じディレクトリのものを使います。
+選ぶのは、今 Windows で使えているデバイスだけにしてください。後から Linux でペアリングし直したデバイスを置き換えると、使えなくなるおそれがあります。
+
+アプリ本体は一般ユーザーの権限で動きます。最初の接続にも、管理者の権限は使いません。`/var/lib/bluetooth` への書き込みとサービスの再起動だけを、補助コマンド `dualbooth-helper` が管理者の権限で行います。補助コマンドは `/usr/libexec/dualbooth/dualbooth-helper` にあればそれを使い、なければ `dualbooth-tui` と同じディレクトリのものを使います。
 
 バックアップは `/var/lib/dualbooth/backups/<日時>/` に作ります。鍵を含むので、不要になったら消してください。
 

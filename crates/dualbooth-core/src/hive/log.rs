@@ -200,7 +200,11 @@ fn recover_with_limit(
     }
 
     // 使えないログに何が入っていたかは分からないので、もう片方を適用できても知らせる。
-    let has_unusable_log = new_logs.len() < LOG_COUNT;
+    // 0 バイトのログは未使用とみなす。ただし base block を補ったときは、残ったログが最新の
+    // ものか確かめられないので、0 バイトでも知らせる。
+    let empty_logs = logs.iter().filter(|l| l.is_empty()).count();
+    let ignorable_logs = if header.checksum_ok { empty_logs } else { 0 };
+    let has_unusable_log = new_logs.len() + ignorable_logs < LOG_COUNT;
     // 番号がつながらずに適用しないログも含めて、先に全部を読む。
     let usable: Vec<_> = usable.into_iter().map(|l| (l, l.entries())).collect();
     let has_unreadable_log = usable.iter().any(|(_, (entries, _))| entries.is_empty());
@@ -323,9 +327,8 @@ mod tests {
     #[test]
     fn one_unusable_log_is_reported_even_if_the_other_is_applied() {
         type Damage = fn(Vec<u8>) -> Option<Vec<u8>>;
-        let damages: [(&str, Damage); 6] = [
+        let damages: [(&str, Damage); 5] = [
             ("ファイルがない", |_| None),
-            ("0 バイト", |_| Some(vec![])),
             ("512 バイト未満", |log| {
                 Some(log[..HEADER_LEN - 1].to_vec())
             }),
@@ -362,6 +365,34 @@ mod tests {
                 let stops = name.starts_with("先頭は正しい") && !is_log1;
                 assert_eq!(recovered.applied, usize::from(!stops), "{case}");
             }
+        }
+    }
+
+    /// 実機の Windows では、正常な状態でも片方が 0 バイトのことがある。
+    #[test]
+    fn an_empty_log_alone_is_not_a_reason_to_warn() {
+        for is_log1 in [true, false] {
+            let mut files = files(LogShape::SplitAcrossTwo);
+            let log = if is_log1 {
+                &mut files.log1
+            } else {
+                &mut files.log2
+            };
+            *log = Some(vec![]);
+            let recovered = recover_files(&files).unwrap();
+            assert_eq!((recovered.applied, recovered.stale), (1, None));
+        }
+        // もう片方に別の問題があれば、その理由で知らせる。
+        let mut torn = files(LogShape::TornLastEntry);
+        torn.log2 = Some(vec![]);
+        let recovered = recover_files(&torn).unwrap();
+        assert_eq!(recovered.stale, Some(StaleReason::LogsIncomplete));
+        // 補う記録が 1 つもなければ、片方がファイルごとなくても同じ。
+        for log2 in [Some(vec![]), None] {
+            let mut empty = files(LogShape::Empty);
+            empty.log2 = log2;
+            let recovered = recover_files(&empty).unwrap();
+            assert_eq!(recovered.stale, Some(StaleReason::LogsMissing));
         }
     }
 

@@ -96,8 +96,8 @@ mod tests {
         VERSION,
     };
     use dualbooth_core::{
-        Adapter, BdAddr, BluezAdapter, BluezState, BtKeyboard, Device, DeviceKeys, DeviceKind,
-        LoadError, Loaded, Reason, Secret16, Side, StaleReason, Unwritable,
+        Adapter, BdAddr, BluezAdapter, BluezState, BtKeyboard, ConnectState, Device, DeviceKeys,
+        DeviceKind, LoadError, Loaded, Reason, Secret16, Side, StaleReason, Unwritable,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -342,8 +342,9 @@ mod tests {
                 }
             }
             let shown = check(&app, size);
-            // つながったデバイスに、もう一度つなぐ案内を出さない。
-            assert!(!shown.contains(text(lang, TextId::HeadingFirstConnect)));
+            // つながったデバイスには、もう何も求めない。
+            assert!(shown.contains(text(lang, TextId::FirstConnectDone)));
+            assert!(!shown.contains(text(lang, TextId::FirstConnect)));
             let squeeze = |s: &str| s.split_whitespace().collect::<String>();
             let order = squeeze(text(lang, TextId::RestoreInOrder));
             assert!(squeeze(&shown).contains(&order));
@@ -422,8 +423,8 @@ mod tests {
                     assert!(has(&screen(&app), TextId::AlreadyWritten), "一覧の詳細");
                     press(&mut app, &[Char('r')]);
                     let shown = screen(&app);
-                    assert!(has(&shown, TextId::HeadingFirstConnect));
-                    assert!(shown.contains(&format!("bluetoothctl connect {address}")));
+                    assert!(has(&shown, TextId::FirstConnectAfterRestart));
+                    assert!(!shown.contains("bluetoothctl"));
                     assert!(has(&shown, TextId::SummaryNotWritten));
                     assert!(has(&shown, TextId::Retry));
                     let was_dropped = *first == replaced;
@@ -438,6 +439,360 @@ mod tests {
         }
         for (lang, original) in [(Lang::Ja, "元の設定"), (Lang::En, "old settings")] {
             assert!(!text(lang, TextId::ResultFailed).contains(original));
+        }
+    }
+
+    /// `count` 台を読み込み、すべて選んで［書き込んで再起動］を選んだところ。
+    fn write_all(lang: Lang, count: u8, name: &str) -> App {
+        let device = |last: u8| Device {
+            address: BdAddr::new([0x0a, 0x1b, 0x2c, 0, 1, last]),
+            name: Some(format!("{last:02} {name}")),
+            kind: DeviceKind::Classic,
+            keys: DeviceKeys {
+                link_key: Some(Secret16::new([0xab; 16])),
+                le: None,
+            },
+            problems: vec![],
+        };
+        let mut app = app(lang, (80, 24));
+        press(&mut app, &[Enter, Enter]);
+        app.update(Event::Loaded(Ok(Loaded {
+            adapters: vec![Adapter {
+                address: ADAPTER,
+                devices: (0..count).map(device).collect(),
+            }],
+            stale: vec![],
+            applied_log_entries: 0,
+        })));
+        press(&mut app, &[Char(' '), Down].repeat(usize::from(count)));
+        press(&mut app, &[Enter, Right, Enter]);
+        app.update(Event::Helper(HelperEvent::Ready { version: VERSION }));
+        app
+    }
+
+    /// 結果を受け取り、`done` の直前まで進める。先頭の `failed` 台は書けなかった。
+    fn results(app: &mut App, failed: usize, undos: usize, service: ServiceResult) {
+        for (i, id) in app.selected().into_iter().enumerate() {
+            let is_replaced = (failed..failed + undos).contains(&i);
+            // 日時を変え、何回かに分けて置き換えたことにする。
+            let backup = is_replaced.then(|| {
+                let date = format!("202612{:02}T093000Z", 10 + i);
+                format!("/var/lib/dualbooth/backups/{date}/{}/{}/info", id.0, id.1)
+            });
+            app.update(Event::Helper(HelperEvent::Device {
+                adapter: id.0,
+                address: id.1,
+                result: if i < failed {
+                    DeviceResult::Failed
+                } else if is_replaced {
+                    DeviceResult::Replaced
+                } else {
+                    DeviceResult::Created
+                },
+                backup,
+                services: is_replaced.then_some(ServicesResult::None),
+            }));
+        }
+        app.update(Event::Helper(HelperEvent::Service {
+            result: service,
+            retry_scheduled: (service == ServiceResult::StartFailed).then_some(true),
+        }));
+    }
+
+    fn squeeze(s: &str) -> String {
+        s.split_whitespace().collect()
+    }
+
+    /// スクロールしないで見える本文。折り返しの影響を受けないよう、空白を除く。
+    fn first_screen(app: &App) -> String {
+        let page = build(app, 80);
+        let height = page.layout(24).visible();
+        assert_eq!(height, 17);
+        let lines: Vec<String> = page.body.iter().map(ToString::to_string).collect();
+        squeeze(&lines[..lines.len().min(height)].concat())
+    }
+
+    /// 今すること、書けなかった台数と名前、戻し方が、1 画面目に出る。
+    #[test]
+    fn what_to_do_now_fits_the_first_screen() {
+        use TextId::*;
+        let done = |app: &mut App| {
+            app.update(Event::Helper(HelperEvent::Done));
+        };
+        let connect = |app: &mut App, state| {
+            let devices: Vec<_> = app.connection_targets().collect();
+            for device in devices {
+                app.update(Event::Connect {
+                    session: 1,
+                    device,
+                    state,
+                });
+            }
+        };
+        type Finish<'a> = &'a dyn Fn(&mut App);
+        let finished = |state| {
+            move |app: &mut App| {
+                done(app);
+                connect(app, state);
+                app.update(Event::ConnectFinished { session: 1 });
+            }
+        };
+        let failed = finished(ConnectState::Failed);
+        let unavailable = finished(ConnectState::Unavailable);
+        let power_off = finished(ConnectState::PowerOff);
+        let connected = finished(ConnectState::Ready);
+        let trying = |app: &mut App| {
+            done(app);
+            connect(app, ConnectState::Connecting);
+        };
+        let power_lost = |app: &mut App| {
+            app.update(Event::Helper(HelperEvent::Power {
+                result: PowerResult::Timeout,
+            }));
+            done(app);
+        };
+        let not_back = |app: &mut App| {
+            for result in [ReconnectResult::Trying, ReconnectResult::Failed] {
+                app.update(Event::Helper(HelperEvent::Reconnect {
+                    address: BdAddr::new([0x0a, 0x1b, 0x2c, 0, 9, 9]),
+                    result,
+                }));
+            }
+        };
+        let restarted = ServiceResult::Restarted;
+        let cases: [(ServiceResult, Finish<'_>, &[TextId]); 9] = [
+            (
+                ServiceResult::Skipped,
+                &done,
+                &[FirstConnectAfterRestart, RestartToConnect],
+            ),
+            (
+                ServiceResult::StartFailed,
+                &done,
+                &[FirstConnectAfterRestart, RestartToConnect],
+            ),
+            (restarted, &|_| (), &[FirstConnectSoon]),
+            (restarted, &trying, &[FirstConnect]),
+            (restarted, &failed, &[FirstConnectPending, FirstConnectHelp]),
+            (restarted, &unavailable, &[FirstConnectManually]),
+            (restarted, &power_off, &[FirstConnectPowerOff]),
+            (
+                restarted,
+                &power_lost,
+                &[FirstConnectPowerOff, PowerNotRestored],
+            ),
+            (restarted, &connected, &[FirstConnectDone]),
+        ];
+        let long = "とても長い名前 and long ".repeat(6);
+        for lang in [Lang::Ja, Lang::En] {
+            for (count, unwritten) in [(1, 0), (3, 0), (4, 1), (50, 0), (50, 3)] {
+                for name in ["Mouse", &long] {
+                    for undos in 0..=2.min(count - unwritten) {
+                        for (service, finish, expected) in &cases {
+                            for has_missing in [false, true] {
+                                // 行数の多いほうだけを確かめれば足りる。
+                                if count == 50 && !has_missing {
+                                    continue;
+                                }
+                                let mut app = write_all(lang, count as u8, name);
+                                results(&mut app, unwritten, undos, *service);
+                                if has_missing {
+                                    not_back(&mut app);
+                                }
+                                finish(&mut app);
+                                check(&app, (80, 24));
+                                let shown = first_screen(&app);
+                                let context = || {
+                                    format!(
+                                        "{lang:?} {count} {unwritten} {undos} {expected:?} {has_missing}\n{}",
+                                        screen(&app)
+                                    )
+                                };
+                                let has = |s: &str| shown.contains(&squeeze(s));
+                                for &id in *expected {
+                                    assert!(has(text(lang, id)), "{id:?} {}", context());
+                                }
+                                if unwritten > 0 {
+                                    let count = crate::format::device_count(lang, unwritten);
+                                    let label = text(lang, SummaryNotWritten);
+                                    assert!(has(&format!("{label}: {count}")), "{}", context());
+                                    let name = format!("00 {name}");
+                                    let name = crate::format::short_name(lang, Some(&name));
+                                    assert!(has(&name), "{}", context());
+                                }
+                                let command = "/restore.sh";
+                                match undos {
+                                    0 => assert!(!has(command)),
+                                    1 => assert!(has(command), "{}", context()),
+                                    _ => {
+                                        let below = crate::format::fill(
+                                            lang,
+                                            RestoreManyBelow,
+                                            &[&undos.to_string()],
+                                        );
+                                        assert!(has(&below), "{}", context());
+                                        // 説明なしに、一部だけが見えてはいけない。
+                                        let order = has(text(lang, RestoreInOrder));
+                                        assert!(!has(command) || order, "{}", context());
+                                    }
+                                }
+                                // 手動のコマンドは、アプリから接続できないときだけ。
+                                assert_eq!(
+                                    screen(&app).contains("bluetoothctl connect"),
+                                    expected.contains(&FirstConnectManually)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_device_being_connected_is_named() {
+        for lang in [Lang::Ja, Lang::En] {
+            let mut app = write_all(lang, 3, "Mouse");
+            results(&mut app, 0, 0, ServiceResult::Restarted);
+            app.update(Event::Helper(HelperEvent::Done));
+            let targets: Vec<_> = app.connection_targets().collect();
+            for (device, state) in [
+                (targets[0], ConnectState::Connected),
+                (targets[1], ConnectState::Connecting),
+            ] {
+                app.update(Event::Connect {
+                    session: 1,
+                    device,
+                    state,
+                });
+            }
+            let left = crate::format::device_count(lang, 2);
+            let now = crate::format::fill(lang, TextId::FirstConnectNow, &["01 Mouse", &left]);
+            assert!(first_screen(&app).contains(&squeeze(&now)));
+            // 接続中、済んでいないもの、済んだものの順。
+            let body = check(&app, (80, 24));
+            let rows: Vec<&str> = body.lines().filter(|l| l.starts_with("- 0")).collect();
+            let states = [
+                TextId::Connecting,
+                TextId::ConnectWaiting,
+                TextId::Reconnected,
+            ];
+            let names = ["01", "02", "00"];
+            for ((row, id), name) in rows.iter().zip(states).zip(names) {
+                assert_eq!(*row, format!("- {name} Mouse: {}", text(lang, id)));
+            }
+        }
+    }
+
+    #[test]
+    fn states_and_notices_fit_their_space() {
+        use TextId::*;
+        let long = "とても長い名前".repeat(20);
+        let address = Some(BdAddr::new([0xff; 6]));
+        for lang in [Lang::Ja, Lang::En] {
+            for id in [
+                ConnectWaiting,
+                Connecting,
+                Reconnected,
+                ConnectReady,
+                ConnectFailed,
+                ConnectKeyRejected,
+                ConnectPowerOff,
+                ConnectNotFound,
+                ConnectUnavailable,
+                Reconnecting,
+                WakeDevice,
+            ] {
+                assert!(width(text(lang, id)) <= 34, "{id:?}");
+                for address in [None, address] {
+                    let row = crate::format::state_row(lang, Some(&long), address, id);
+                    assert!(width(&row) <= 78, "{row}");
+                }
+            }
+            // 知らせは 2 行まで。
+            for id in [
+                QuitPending,
+                ConnectPending,
+                SelectionReduced,
+                UnwrittenNotListed,
+            ] {
+                let filled = crate::format::fill(lang, id, &["50 devices"]);
+                assert!(crate::format::wrap(&filled, 76).len() <= 2, "{id:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_confirmation_starts_with_what_must_be_known() {
+        use TextId::*;
+        let long = "とても長い名前 and long ".repeat(6);
+        let helper = "/home/user/dualbooth/target/debug/dualbooth-helper";
+        for lang in [Lang::Ja, Lang::En] {
+            // ラベルと合わせて、ちょうど 78 桁のパス。
+            let label = width(text(lang, UntrustedHelper)) + 2;
+            let path = format!("{}{helper}", "/x".repeat((78 - label - helper.len()) / 2));
+            for count in [1, 3, 50] {
+                for name in ["Mouse", &long] {
+                    for paired in [Some(false), Some(true), None] {
+                        let mut app = write_all(lang, count, name);
+                        app.update(Event::HelperExited {
+                            code: Some(1),
+                            ready_seen: true,
+                            done_seen: false,
+                        });
+                        app.env.untrusted_helper = Some(path.clone().into());
+                        press(&mut app, &[Esc]);
+                        assert_eq!(app.screen(), ScreenId::Confirm);
+                        let ids = app.selected();
+                        app.update(Event::Bluez(paired.map(|paired| {
+                            BluezState {
+                                adapters: vec![BluezAdapter {
+                                    address: ADAPTER,
+                                    path: "/org/bluez/hci0".into(),
+                                    powered: true,
+                                }],
+                                devices: ids
+                                    .iter()
+                                    .filter(|_| paired)
+                                    .map(|id| dualbooth_core::BluezDevice {
+                                        adapter: id.0,
+                                        address: id.1,
+                                        name: None,
+                                        paired: true,
+                                        connected: false,
+                                        path: String::new(),
+                                    })
+                                    .collect(),
+                            }
+                        })));
+                        app.update(Event::Keyboards(vec![BtKeyboard {
+                            name: long.clone(),
+                            address: Some(ids[0].1),
+                        }]));
+                        check(&app, (80, 24));
+                        let shown = first_screen(&app);
+                        let context = || format!("{lang:?} {count} {paired:?}\n{}", screen(&app));
+                        let has = |s: &str| shown.contains(&squeeze(s));
+                        let mut expected =
+                            vec![ChooseWorkingInWindows, UntrustedHelperNote, KeyboardInUse];
+                        expected.push(KeyboardIsTarget);
+                        let may_replace = paired != Some(false);
+                        if may_replace {
+                            expected.extend([RepairedInLinux, ReplaceLoses, KeepsServices]);
+                        } else {
+                            assert!(!has(text(lang, RepairedInLinux)), "{}", context());
+                        }
+                        for id in expected {
+                            assert!(has(text(lang, id)), "{id:?} {}", context());
+                        }
+                        assert!(has(&path), "{}", context());
+                        let name = crate::format::short_name(lang, Some(&format!("00 {name}")));
+                        assert!(has(&name), "{}", context());
+                        let keyboard = crate::format::short_name(lang, Some(&long));
+                        assert!(has(&keyboard), "{}", context());
+                    }
+                }
+            }
         }
     }
 

@@ -96,6 +96,67 @@ pub fn run(command: &mut Command, timeout: Duration, capture: bool) -> Option<Fi
     Some(Finished { status, stdout })
 }
 
+/// 標準エラーの上限。
+const MAX_MESSAGE: u64 = 64 * 1024;
+
+/// [`run_until`] の終わり方。
+pub enum Ended {
+    Finished {
+        status: ExitStatus,
+        stderr: Vec<u8>,
+    },
+    /// 起動できない。
+    NotStarted,
+    TimedOut,
+    /// やめる指示があった。
+    Cancelled,
+}
+
+/// 標準エラーを読み、途中でもやめられる実行。終わらないものと、やめたものは止める。
+///
+/// 標準入力と標準出力は捨てる。
+pub fn run_until(
+    command: &mut Command,
+    timeout: Duration,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Ended {
+    let deadline = Instant::now() + timeout;
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    let Ok(mut child) = command.stderr(Stdio::piped()).spawn() else {
+        return Ended::NotStarted;
+    };
+    let (sender, receiver) = mpsc::channel();
+    if let Some(stderr) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.take(MAX_MESSAGE).read_to_end(&mut bytes);
+            let _ = sender.send(bytes);
+        });
+    }
+    let mut pause = Duration::from_millis(1);
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // 孫プロセスがパイプを持ち続けても、待たされないようにする。
+                let stderr = receiver.recv_timeout(Duration::from_millis(500));
+                return Ended::Finished {
+                    status,
+                    stderr: stderr.unwrap_or_default(),
+                };
+            }
+            Ok(None) if is_cancelled() => break Ended::Cancelled,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            _ => break Ended::TimedOut,
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    ended
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +168,35 @@ mod tests {
         let finished = run(&mut command, Duration::from_secs(10), true).unwrap();
         assert_eq!(finished.status.code(), Some(3));
         assert_eq!(finished.stdout, b"out\n");
+    }
+
+    #[test]
+    fn reads_the_error_text_and_stops_on_request() {
+        let shell = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        };
+        let long = Duration::from_secs(20);
+        let ended = run_until(&mut shell("echo out; echo err >&2; exit 3"), long, &|| {
+            false
+        });
+        let Ended::Finished { status, stderr } = ended else {
+            panic!("終わっていない");
+        };
+        assert_eq!((status.code(), &stderr[..]), (Some(3), &b"err\n"[..]));
+
+        let started = Instant::now();
+        let is_cancelled = || started.elapsed() > Duration::from_millis(50);
+        let ended = run_until(&mut shell("sleep 30"), long, &is_cancelled);
+        assert!(matches!(ended, Ended::Cancelled));
+        let short = Duration::from_millis(50);
+        let ended = run_until(&mut shell("sleep 30"), short, &|| false);
+        assert!(matches!(ended, Ended::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let mut missing = Command::new("/nonexistent/program");
+        let ended = run_until(&mut missing, long, &|| false);
+        assert!(matches!(ended, Ended::NotStarted));
     }
 
     #[test]
