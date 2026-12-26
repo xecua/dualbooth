@@ -7,6 +7,8 @@ use acceptance_connect_support::*;
 use acceptance_support::*;
 
 const TIME: &str = "20261226T000000Z";
+/// systemd でない環境で示す、手動で再起動するコマンド。空白を除いた形。
+const MANUAL_RESTART: &str = "rc-servicebluetoothrestart";
 
 /// 一覧まで進めたアプリ。`paired` は Linux に登録があるデバイス。
 fn listed(lang: Lang, paired: &[&str]) -> App {
@@ -42,15 +44,60 @@ fn connecting(lang: Lang, devices: &[&str]) -> (App, u32) {
     (app, session)
 }
 
+/// 1 台ずつ試して、`states` の結果になったことを伝える。
+fn settle(app: &mut App, session: u32, states: &[(&str, ConnectState)]) {
+    for (device, state) in states {
+        report(app, session, &id(device), ConnectState::Connecting);
+        report(app, session, &id(device), *state);
+    }
+}
+
+fn devices_of<'a>(states: &[(&'a str, ConnectState)]) -> Vec<&'a str> {
+    states.iter().map(|(device, _)| *device).collect()
+}
+
+/// `states` の結果で、最初の接続が終わったところまで。
+fn ended(lang: Lang, states: &[(&str, ConnectState)]) -> App {
+    let (mut app, session) = connecting(lang, &devices_of(states));
+    settle(&mut app, session, states);
+    finish_connecting(&mut app, session);
+    app
+}
+
+/// systemd でない環境で書き込み、手動で再起動したつもりで［もう一度接続する］を選んで、終わったところまで。
+fn ended_without_systemd(lang: Lang, states: &[(&str, ConnectState)]) -> App {
+    let mut app = listed_without_systemd(lang);
+    write_only(&mut app, lang, &devices_of(states));
+    let effects = push_button(&mut app, lang, TextId::ConnectAgain);
+    let (session, _) = connection(&effects).expect("接続が始まらない");
+    settle(&mut app, session, states);
+    finish_connecting(&mut app, session);
+    app
+}
+
+/// 一覧から、`devices` を新しく登録する。再起動はしない。
+fn write_only(app: &mut App, lang: Lang, devices: &[&str]) {
+    write(app, lang, devices, TextId::WriteOnly);
+    let mut events: Vec<Value> = devices.iter().map(|d| created(&id(d))).collect();
+    events.push(service("skipped"));
+    let mut effects = send(app, events);
+    effects.extend(complete(app));
+    assert!(connection(&effects).is_none(), "再起動の前に接続を始めた");
+}
+
+/// 一覧から、`Services` を引き継いだ置き換えとして `device` を書き込む。再起動はしない。
+fn replace_only(app: &mut App, lang: Lang, device: &str) {
+    write(app, lang, &[device], TextId::WriteOnly);
+    let events = vec![replaced(&id(device), "kept", TIME), service("skipped")];
+    let mut effects = send(app, events);
+    effects.extend(complete(app));
+    assert!(connection(&effects).is_none());
+}
+
 /// 書き込みだけを行い、再起動がまだ必要なところまで。
 fn written_only(lang: Lang, devices: &[&str]) -> App {
     let mut app = listed(lang, &[]);
-    write(&mut app, lang, devices, TextId::WriteOnly);
-    let mut events: Vec<Value> = devices.iter().map(|d| created(&id(d))).collect();
-    events.push(service("skipped"));
-    let mut effects = send(&mut app, events);
-    effects.extend(complete(&mut app));
-    assert!(connection(&effects).is_none(), "再起動の前に接続を始めた");
+    write_only(&mut app, lang, devices);
     app
 }
 
@@ -84,6 +131,53 @@ fn to_result(app: &mut App) {
 /// `devices` だけがつながっている BlueZ の状態。
 fn connected_in_bluez(devices: &[&str]) -> Event {
     Event::Bluez(Some(bluez(devices)))
+}
+
+// ---- 画面の調べ方 ----
+
+/// 下までスクロールした分も含めて、`id` の文が出ている回数。値を埋め込まない文にだけ使う。
+fn times(app: &mut App, lang: Lang, id: TextId) -> usize {
+    whole(app).matches(&joined(&[text(lang, id)])).count()
+}
+
+#[track_caller]
+fn assert_nowhere(app: &mut App, lang: Lang, ids: &[fn() -> TextId]) {
+    for id in ids {
+        assert_eq!(
+            times(app, lang, id()),
+            0,
+            "「{}」が出ている",
+            text(lang, id())
+        );
+    }
+}
+
+/// `!` で始まる行に出ていること。
+#[track_caller]
+fn assert_warns(app: &mut App, lang: Lang, id: TextId) {
+    assert_shows(app, lang, id);
+    let head: String = joined(&[text(lang, id)]).chars().take(12).collect();
+    let expected = format!("!{head}");
+    let lines = lines(app, 120, 40);
+    assert!(
+        lines.iter().any(|l| joined(&[l]).starts_with(&expected)),
+        "「{}」に ! が付いていない:\n{}",
+        text(lang, id),
+        lines.join("\n")
+    );
+}
+
+/// `first` が `second` より上に出ていること。
+#[track_caller]
+fn assert_above(app: &mut App, lang: Lang, first: TextId, second: TextId) {
+    let screen = whole(app);
+    let at = |id| {
+        let text = text(lang, id);
+        screen
+            .find(&joined(&[text]))
+            .unwrap_or_else(|| panic!("「{text}」がない: {screen}"))
+    };
+    assert!(at(first) < at(second), "順が逆: {screen}");
 }
 
 // ---- 始める時（設計書 §3.11 の表） ----
@@ -255,6 +349,8 @@ fn a_failed_service_or_power_does_not_start_it() {
     }
 }
 
+// ---- systemd でない環境（設計書 §6 の「再起動の要否」） ----
+
 // T-1727
 #[test]
 fn without_systemd_the_user_starts_it_after_a_manual_restart() {
@@ -277,6 +373,113 @@ fn without_systemd_the_user_starts_it_after_a_manual_restart() {
         assert_shows(&mut app, lang, TextId::FirstConnectPending);
         assert_hides(&mut app, lang, TextId::FirstConnectAfterRestart);
         assert_hides(&mut app, lang, TextId::RestartManuallyToConnect);
+
+        // 再起動したかどうかは分からないので、していない場合のためにコマンドを残す
+        assert_shows(&mut app, lang, TextId::RestartIfNotDone);
+        assert_shows(&mut app, lang, TextId::RestartManuallyOther);
+        assert!(whole(&mut app).contains(MANUAL_RESTART));
+        assert_nowhere(
+            &mut app,
+            lang,
+            &[|| TextId::ServiceSkipped, || TextId::RestartManually],
+        );
+        assert_quits_only_on_the_second_press(&mut app, lang, "未接続あり");
+
+        // 「見えません」だけなら、再起動の忘れも挙げる
+        let mut app = ended_without_systemd(lang, &[(&device, ConnectState::NotFound)]);
+        assert_warns(&mut app, lang, TextId::FirstConnectNotFoundManual);
+        assert_shows(&mut app, lang, TextId::RestartIfNotDone);
+        assert_nowhere(
+            &mut app,
+            lang,
+            &[
+                || TextId::FirstConnectNotFound,
+                || TextId::FirstConnectPending,
+                || TextId::NotFoundHelp,
+            ],
+        );
+    }
+}
+
+// T-1727: 全台が済めば、新しい設定が読まれたとみなす
+#[test]
+fn without_systemd_nothing_is_left_once_every_device_is_connected() {
+    let device = typical().le;
+    for lang in LANGS {
+        for state in [ConnectState::Connected, ConnectState::Ready] {
+            let mut app = ended_without_systemd(lang, &[(&device, state)]);
+            assert_shows(&mut app, lang, TextId::FirstConnectDone);
+            assert_nowhere(
+                &mut app,
+                lang,
+                &[
+                    || TextId::FirstConnectAfterRestart,
+                    || TextId::RestartIfNotDone,
+                    || TextId::ServiceSkipped,
+                    || TextId::RestartManually,
+                    || TextId::RestartManuallyOther,
+                ],
+            );
+            assert!(!whole(&mut app).contains(MANUAL_RESTART));
+            assert!(quits(&press(&mut app, KeyCode::Char('q'))));
+        }
+    }
+}
+
+#[track_caller]
+fn assert_manual_restart_is_needed(app: &mut App, lang: Lang, place: &str) {
+    assert_shows(app, lang, TextId::ServiceSkipped);
+    assert!(whole(app).contains(MANUAL_RESTART), "{place}");
+    assert_nowhere(
+        app,
+        lang,
+        &[|| TextId::RestartIfNotDone, || TextId::FirstConnectDone],
+    );
+}
+
+// T-1727、C-19: 新しい設定は、もう一度再起動するまで読まれない
+#[test]
+fn without_systemd_another_write_needs_another_restart() {
+    let d = typical();
+    let other = d.classic[0].as_str();
+    for lang in LANGS {
+        for state in [ConnectState::Connected, ConnectState::Failed] {
+            let mut app = ended_without_systemd(lang, &[(&d.le, state)]);
+            to_list(&mut app);
+            write_only(&mut app, lang, &[other]);
+            assert_shows(&mut app, lang, TextId::FirstConnectAfterRestart);
+            assert_shows(&mut app, lang, TextId::RestartManuallyToConnect);
+            assert_manual_restart_is_needed(&mut app, lang, "別のデバイスの後");
+            assert_quits_only_on_the_second_press(&mut app, lang, "別のデバイスの後");
+        }
+
+        // 1 台も書けなければ、新しい設定はないので戻らない
+        let mut app = ended_without_systemd(lang, &[(&d.le, ConnectState::Connected)]);
+        to_list(&mut app);
+        write(&mut app, lang, &[other], TextId::WriteOnly);
+        send(&mut app, vec![failed(&id(other)), service("skipped")]);
+        complete(&mut app);
+        assert_nowhere(
+            &mut app,
+            lang,
+            &[|| TextId::ServiceSkipped, || TextId::RestartIfNotDone],
+        );
+        assert!(quits(&press(&mut app, KeyCode::Char('q'))));
+
+        // 途中で終わったら、書けたかどうかが分からないので戻る
+        let mut app = ended_without_systemd(lang, &[(&d.le, ConnectState::Connected)]);
+        to_list(&mut app);
+        write(&mut app, lang, &[other], TextId::WriteOnly);
+        // 補助コマンドは、書き込みを始める前に段階を知らせる（設計書 §5.3）
+        send(&mut app, vec![json!({"event": "stage", "name": "writing"})]);
+        helper_exits(&mut app, 1, true, false);
+        assert_quits_only_on_the_second_press(&mut app, lang, "途中で終わった後");
+
+        // 対象がなければ、再起動したことを確かめる手がかりがない（設計書 §5.5）
+        let mut app = listed_without_systemd(lang);
+        replace_only(&mut app, lang, other);
+        assert_manual_restart_is_needed(&mut app, lang, "引き継いだだけ");
+        assert_quits_only_on_the_second_press(&mut app, lang, "引き継いだだけ");
     }
 }
 
@@ -295,9 +498,65 @@ fn before_done_the_user_is_told_to_wait_instead_of_turning_devices_on() {
         );
         assert_shows(&mut app, lang, TextId::FirstConnectSoon);
         assert_hides(&mut app, lang, TextId::FirstConnect);
+        // 待てば自動で始まる
+        assert_shows(&mut app, lang, TextId::ConnectWaiting);
+        assert_nowhere(
+            &mut app,
+            lang,
+            &[|| TextId::ConnectNotYet, || TextId::FirstConnectWait],
+        );
         for button in [TextId::ConnectAgain, TextId::StopConnecting] {
             assert!(!has_button(&mut app, lang, button), "done の前");
         }
+    }
+}
+
+// T-1737: 終わっても自動では始まらないときは、始まるように言わない
+#[test]
+fn before_done_the_user_is_not_promised_a_connection_that_will_not_start() {
+    let d = typical();
+    let unpromised: [fn() -> TextId; 4] = [
+        || TextId::FirstConnectSoon,
+        || TextId::FirstConnectPowerOff,
+        || TextId::FirstConnectPending,
+        || TextId::ConnectWaiting,
+    ];
+    for lang in LANGS {
+        // 電源が戻らない
+        let mut app = listed(lang, &[]);
+        write(&mut app, lang, &[&d.le], TextId::WriteAndRestart);
+        send(
+            &mut app,
+            vec![created(&id(&d.le)), service("restarted"), power("timeout")],
+        );
+        assert_shows(&mut app, lang, TextId::FirstConnectWait);
+        assert_shows(&mut app, lang, TextId::PowerNotRestored);
+        assert_shows(&mut app, lang, TextId::ConnectNotYet);
+        assert_nowhere(&mut app, lang, &unpromised);
+        assert!(!has_button(&mut app, lang, TextId::ConnectAgain));
+        assert!(connection(&complete(&mut app)).is_none());
+        assert_shows(&mut app, lang, TextId::FirstConnectPowerOff);
+        assert_shows(&mut app, lang, TextId::ConnectNotYet);
+        assert_nowhere(&mut app, lang, &[|| TextId::FirstConnectWait]);
+
+        // 前に書いた対象が残っていて、停止に失敗した
+        let mut app = ended(lang, &[(&d.le, ConnectState::Failed)]);
+        to_list(&mut app);
+        write(&mut app, lang, &[&d.classic[0]], TextId::WriteAndRestart);
+        send(
+            &mut app,
+            vec![
+                failed(&id(&d.classic[0])),
+                service("stop_failed"),
+                power("ok"),
+            ],
+        );
+        assert_shows(&mut app, lang, TextId::FirstConnectWait);
+        assert_nowhere(&mut app, lang, &unpromised);
+        assert!(connection(&complete(&mut app)).is_none());
+        assert_shows(&mut app, lang, TextId::FirstConnectPending);
+        assert_shows(&mut app, lang, TextId::ServiceStopFailed);
+        assert!(has_button(&mut app, lang, TextId::ConnectAgain));
     }
 }
 
@@ -327,55 +586,113 @@ fn the_device_being_connected_is_named() {
     }
 }
 
-/// 終わったときの状態ごとの、（状態、短い文、今すること、もう一度接続できるか）。
+// T-1736
+#[test]
+fn guidance_while_connecting_is_about_the_device_to_try_next() {
+    let d = typical();
+    let first = d.classic[0].as_str();
+    for lang in LANGS {
+        // 巡回の間。鍵を拒否したデバイスは、もう試さない
+        let (mut app, session) = connecting(lang, &[first, &d.le]);
+        settle(
+            &mut app,
+            session,
+            &[
+                (first, ConnectState::KeyRejected),
+                (&d.le, ConnectState::Failed),
+            ],
+        );
+        let screen = first_page(&mut app);
+        assert_connecting_now(&screen, lang, &name_of(&d.le), 2);
+
+        // 片方の電源が切れていても、もう片方の接続中は、押せないボタンを案内しない
+        let (mut app, session) = connecting(lang, &[first, &d.le]);
+        settle(&mut app, session, &[(first, ConnectState::PowerOff)]);
+        report(&mut app, session, &id(&d.le), ConnectState::Connecting);
+        assert_shows(&mut app, lang, TextId::FirstConnect);
+        assert_shows(&mut app, lang, TextId::ConnectPowerOff);
+        assert_nowhere(&mut app, lang, &[|| TextId::FirstConnectPowerOff]);
+        assert!(!has_button(&mut app, lang, TextId::ConnectAgain));
+        report(&mut app, session, &id(&d.le), ConnectState::Failed);
+        finish_connecting(&mut app, session);
+        assert_warns(&mut app, lang, TextId::FirstConnectPowerOff);
+        assert_nowhere(&mut app, lang, &[|| TextId::FirstConnect]);
+        assert!(has_button(&mut app, lang, TextId::ConnectAgain));
+
+        // 最後の結果が届いてから終わるまでは、試しているデバイスがない
+        let (mut app, session) = connecting(lang, &[first]);
+        settle(&mut app, session, &[(first, ConnectState::KeyRejected)]);
+        assert_shows(&mut app, lang, TextId::FirstConnect);
+        assert_hides(&mut app, lang, TextId::FirstConnectNow);
+    }
+}
+
+/// 終わったときの状態ごとの、（状態、短い文、今すること、出さない文、もう一度接続できるか）。
 type Outcome = (
-    fn() -> ConnectState,
+    ConnectState,
     fn() -> TextId,
-    fn() -> Vec<TextId>,
+    &'static [fn() -> TextId],
+    &'static [fn() -> TextId],
     bool,
 );
 
 const OUTCOMES: [Outcome; 7] = [
     (
-        || ConnectState::Connected,
+        ConnectState::Connected,
         || TextId::Reconnected,
-        || vec![TextId::FirstConnectDone],
+        &[|| TextId::FirstConnectDone],
+        &[],
         false,
     ),
     (
-        || ConnectState::Ready,
+        ConnectState::Ready,
         || TextId::ConnectReady,
-        || vec![TextId::FirstConnectDone],
+        &[|| TextId::FirstConnectDone],
+        &[],
         false,
     ),
     (
-        || ConnectState::Failed,
+        ConnectState::Failed,
         || TextId::ConnectFailed,
-        || vec![TextId::FirstConnectPending, TextId::FirstConnectHelp],
+        &[|| TextId::FirstConnectPending, || TextId::FirstConnectHelp],
+        &[],
         true,
     ),
+    // 電源を入れ直しても直らないので、電源の案内は出さない
     (
-        || ConnectState::KeyRejected,
+        ConnectState::KeyRejected,
         || TextId::ConnectKeyRejected,
-        || vec![TextId::FirstConnectPending, TextId::FirstConnectHelp],
+        &[
+            || TextId::FirstConnectKeyRejected,
+            || TextId::KeyRejectedHelp,
+        ],
+        &[|| TextId::FirstConnectPending, || TextId::FirstConnectHelp],
         true,
     ),
     (
-        || ConnectState::NotFound,
+        ConnectState::NotFound,
         || TextId::ConnectNotFound,
-        || vec![TextId::FirstConnectPending, TextId::FirstConnectHelp],
+        &[|| TextId::FirstConnectNotFound],
+        &[
+            || TextId::FirstConnectPending,
+            || TextId::FirstConnectHelp,
+            // 「今すること」に同じ対処がある
+            || TextId::NotFoundHelp,
+        ],
         true,
     ),
     (
-        || ConnectState::PowerOff,
+        ConnectState::PowerOff,
         || TextId::ConnectPowerOff,
-        || vec![TextId::FirstConnectPowerOff],
+        &[|| TextId::FirstConnectPowerOff],
+        &[],
         true,
     ),
     (
-        || ConnectState::Unavailable,
+        ConnectState::Unavailable,
         || TextId::ConnectUnavailable,
-        || vec![TextId::FirstConnectManually],
+        &[|| TextId::FirstConnectManually],
+        &[],
         true,
     ),
 ];
@@ -385,15 +702,14 @@ const OUTCOMES: [Outcome; 7] = [
 fn every_outcome_tells_the_state_and_what_to_do() {
     let device = typical().le;
     for lang in LANGS {
-        for (state, label, actions, can_retry) in OUTCOMES {
-            let (mut app, session) = connecting(lang, &[&device]);
-            report(&mut app, session, &id(&device), ConnectState::Connecting);
-            report(&mut app, session, &id(&device), state());
-            finish_connecting(&mut app, session);
+        for (state, label, actions, hidden, can_retry) in OUTCOMES {
+            let mut app = ended(lang, &[(&device, state)]);
             assert_shows(&mut app, lang, label());
-            for action in actions() {
-                assert_shows(&mut app, lang, action);
+            for action in actions {
+                assert_shows(&mut app, lang, action());
+                assert_eq!(times(&mut app, lang, action()), 1, "同じ文が 2 回出ている");
             }
+            assert_nowhere(&mut app, lang, hidden);
             assert_eq!(has_button(&mut app, lang, TextId::ConnectAgain), can_retry);
             assert!(!has_button(&mut app, lang, TextId::StopConnecting));
 
@@ -401,9 +717,164 @@ fn every_outcome_tells_the_state_and_what_to_do() {
             let command = joined(&[format!("bluetoothctl connect {device}")]);
             assert_eq!(
                 whole(&mut app).contains(&command),
-                matches!(state(), ConnectState::Unavailable)
+                state == ConnectState::Unavailable
             );
         }
+    }
+}
+
+// T-1735: 混ざったときも、それぞれの対処が画面のどこかにある
+#[test]
+fn mixed_outcomes_keep_the_remedy_of_each_device() {
+    let d = typical();
+    let pair = |first, second| [(d.classic[0].as_str(), first), (d.le.as_str(), second)];
+    for lang in LANGS {
+        let mut app = ended(lang, &pair(ConnectState::KeyRejected, ConnectState::Failed));
+        assert_shows(&mut app, lang, TextId::FirstConnectPending);
+        assert_nowhere(&mut app, lang, &[|| TextId::FirstConnectKeyRejected]);
+        assert_eq!(times(&mut app, lang, TextId::KeyRejectedHelp), 1);
+
+        let mut app = ended(lang, &pair(ConnectState::NotFound, ConnectState::Failed));
+        assert_shows(&mut app, lang, TextId::FirstConnectPending);
+        assert_nowhere(&mut app, lang, &[|| TextId::FirstConnectNotFound]);
+        assert_eq!(times(&mut app, lang, TextId::NotFoundHelp), 1);
+
+        // 並ぶ順によらず、鍵の拒否を先に出す
+        for states in [
+            pair(ConnectState::KeyRejected, ConnectState::NotFound),
+            pair(ConnectState::NotFound, ConnectState::KeyRejected),
+        ] {
+            let mut app = ended(lang, &states);
+            assert_warns(&mut app, lang, TextId::FirstConnectKeyRejected);
+            assert_warns(&mut app, lang, TextId::FirstConnectNotFound);
+            assert_above(
+                &mut app,
+                lang,
+                TextId::FirstConnectKeyRejected,
+                TextId::FirstConnectNotFound,
+            );
+            assert_eq!(times(&mut app, lang, TextId::KeyRejectedHelp), 1);
+            assert_nowhere(
+                &mut app,
+                lang,
+                &[|| TextId::FirstConnectPending, || TextId::NotFoundHelp],
+            );
+            assert!(has_button(&mut app, lang, TextId::ConnectAgain));
+        }
+    }
+}
+
+const COMPLETION_AND_WAITING: [fn() -> TextId; 3] = [
+    || TextId::FirstConnectDone,
+    || TextId::FirstConnectWait,
+    || TextId::FirstConnectSoon,
+];
+
+// T-1738
+#[test]
+fn completion_is_told_only_after_the_helper_has_ended() {
+    let d = typical();
+    let kept = d.classic[0].as_str();
+    for lang in LANGS {
+        // 対象は補助コマンドがつなぎ直した。使用中だった別のデバイスは、まだ
+        let mut app = listed(lang, &[kept, &d.le]);
+        write(&mut app, lang, &[kept, &d.le], TextId::WriteAndRestart);
+        send(
+            &mut app,
+            vec![
+                replaced(&id(&d.le), "dropped_invalid", TIME),
+                replaced(&id(kept), "kept", TIME),
+                service("restarted"),
+                power("ok"),
+                reconnect(&d.le, "connected"),
+                reconnect(kept, "trying"),
+            ],
+        );
+        assert_shows(&mut app, lang, TextId::Reconnecting);
+        assert_nowhere(&mut app, lang, &COMPLETION_AND_WAITING);
+        send(&mut app, vec![reconnect(kept, "failed")]);
+        assert_nowhere(&mut app, lang, &COMPLETION_AND_WAITING);
+        assert!(connection(&complete(&mut app)).is_none());
+        assert_shows(&mut app, lang, TextId::FirstConnectDone);
+        assert_warns(&mut app, lang, TextId::WakeDeviceHelp);
+        assert_above(
+            &mut app,
+            lang,
+            TextId::WakeDeviceHelp,
+            TextId::FirstConnectDone,
+        );
+
+        // 前の接続は全台が済んでいて、次の書き込みで停止に失敗した
+        let mut app = ended(lang, &[(&d.le, ConnectState::Connected)]);
+        to_list(&mut app);
+        write(&mut app, lang, &[kept], TextId::WriteAndRestart);
+        send(
+            &mut app,
+            vec![failed(&id(kept)), service("stop_failed"), power("ok")],
+        );
+        assert_nowhere(&mut app, lang, &COMPLETION_AND_WAITING);
+        complete(&mut app);
+        assert_shows(&mut app, lang, TextId::FirstConnectDone);
+        assert_shows(&mut app, lang, TextId::ServiceStopFailed);
+    }
+}
+
+// T-1738: 対象がなければ、最初の接続については何も言わない
+#[test]
+fn nothing_is_said_about_the_first_connection_without_a_target() {
+    let device = typical().le;
+    for lang in LANGS {
+        let mut app = listed(lang, &[&device]);
+        write(&mut app, lang, &[&device], TextId::WriteAndRestart);
+        send(
+            &mut app,
+            vec![
+                replaced(&id(&device), "kept", TIME),
+                service("restarted"),
+                power("timeout"),
+            ],
+        );
+        assert_nowhere(&mut app, lang, &COMPLETION_AND_WAITING);
+        complete(&mut app);
+        assert_shows(&mut app, lang, TextId::PowerNotRestored);
+        assert_nowhere(&mut app, lang, &COMPLETION_AND_WAITING);
+        assert_nowhere(&mut app, lang, &[|| TextId::FirstConnectPowerOff]);
+        assert!(!has_button(&mut app, lang, TextId::ConnectAgain));
+    }
+}
+
+// T-1740: 終わったのか、まだ操作が要るのかが分からなくならないようにする
+#[test]
+fn completion_is_not_told_while_a_restart_is_needed() {
+    let d = typical();
+    let kept = d.classic[0].as_str();
+    for lang in LANGS {
+        let replaced_after_connecting = || {
+            let mut app = ended(lang, &[(&d.le, ConnectState::Connected)]);
+            assert_shows(&mut app, lang, TextId::FirstConnectDone);
+            to_list(&mut app);
+            replace_only(&mut app, lang, kept);
+            app
+        };
+        let mut app = replaced_after_connecting();
+        assert_shows(&mut app, lang, TextId::ServiceSkipped);
+        assert!(has_button(&mut app, lang, TextId::RestartNow));
+        assert_nowhere(
+            &mut app,
+            lang,
+            &[
+                || TextId::FirstConnectDone,
+                || TextId::FirstConnectAfterRestart,
+            ],
+        );
+        assert!(connection(&restart_now(&mut app, lang)).is_none());
+        assert_shows(&mut app, lang, TextId::FirstConnectDone);
+        assert_quits_only_on_the_second_press(&mut replaced_after_connecting(), lang, "再起動前");
+
+        let mut app = ended_without_systemd(lang, &[(&d.le, ConnectState::Connected)]);
+        to_list(&mut app);
+        replace_only(&mut app, lang, kept);
+        assert_manual_restart_is_needed(&mut app, lang, "systemd でない環境");
     }
 }
 
@@ -431,27 +902,149 @@ fn trying_again_needs_no_authentication_and_skips_what_is_done() {
 // T-1732
 #[test]
 fn stopping_and_starting_again_ignores_what_the_old_session_reports() {
-    let device = typical().le;
+    let d = typical();
+    let device = d.classic[0].as_str();
     for lang in LANGS {
-        let (mut app, old) = connecting(lang, &[&device]);
-        report(&mut app, old, &id(&device), ConnectState::Connecting);
+        let (mut app, old) = connecting(lang, &[device, &d.le]);
+        report(&mut app, old, &id(device), ConnectState::Connecting);
+        // 2 台目は、待てば順番が来る
+        assert_shows(&mut app, lang, TextId::ConnectWaiting);
+        assert_nowhere(&mut app, lang, &[|| TextId::ConnectNotYet]);
         let effects = push_button(&mut app, lang, TextId::StopConnecting);
         assert!(stops_connecting(&effects) && !runs_helper(&effects));
-        assert_shows(&mut app, lang, TextId::ConnectWaiting);
+        // やめた後は、待っても進まない
+        assert_shows(&mut app, lang, TextId::ConnectNotYet);
+        assert_nowhere(&mut app, lang, &[|| TextId::ConnectWaiting]);
         assert!(!has_button(&mut app, lang, TextId::StopConnecting));
 
         let effects = push_button(&mut app, lang, TextId::ConnectAgain);
         let (new, _) = connection(&effects).expect("接続が始まらない");
         assert_eq!(new, old + 1);
-        report(&mut app, new, &id(&device), ConnectState::Connecting);
+        report(&mut app, new, &id(device), ConnectState::Connecting);
         // 前の接続の後始末が、後から届く
-        report(&mut app, old, &id(&device), ConnectState::Connected);
+        report(&mut app, old, &id(device), ConnectState::Connected);
         finish_connecting(&mut app, old);
         assert_shows(&mut app, lang, TextId::Connecting);
         assert!(has_button(&mut app, lang, TextId::StopConnecting));
-        report(&mut app, new, &id(&device), ConnectState::Failed);
+        report(&mut app, new, &id(device), ConnectState::Failed);
+        report(&mut app, new, &id(&d.le), ConnectState::Failed);
         finish_connecting(&mut app, new);
         assert!(has_button(&mut app, lang, TextId::ConnectAgain));
+    }
+}
+
+/// 結果が確定した状態ごとの、（状態、短い文、順 7 に残る対処、やめた後の「今すること」）。
+type Settled = (
+    ConnectState,
+    fn() -> TextId,
+    Option<fn() -> TextId>,
+    fn() -> TextId,
+);
+
+const SETTLED: [Settled; 4] = [
+    (
+        ConnectState::KeyRejected,
+        || TextId::ConnectKeyRejected,
+        Some(|| TextId::KeyRejectedHelp),
+        || TextId::FirstConnectPending,
+    ),
+    (
+        ConnectState::NotFound,
+        || TextId::ConnectNotFound,
+        Some(|| TextId::NotFoundHelp),
+        || TextId::FirstConnectPending,
+    ),
+    (
+        ConnectState::PowerOff,
+        || TextId::ConnectPowerOff,
+        None,
+        || TextId::FirstConnectPowerOff,
+    ),
+    (
+        ConnectState::Unavailable,
+        || TextId::ConnectUnavailable,
+        None,
+        || TextId::FirstConnectManually,
+    ),
+];
+
+/// 途中でやめた後、確定した結果だけが残っていること。
+#[track_caller]
+fn assert_only_settled_remains(app: &mut App, lang: Lang, (_, label, help, action): Settled) {
+    assert_shows(app, lang, label());
+    if let Some(help) = help {
+        assert_eq!(times(app, lang, help()), 1, "対処が残っていない");
+    }
+    assert_shows(app, lang, action());
+    assert_shows(app, lang, TextId::ConnectNotYet);
+    assert_nowhere(
+        app,
+        lang,
+        &[
+            || TextId::ConnectFailed,
+            || TextId::Connecting,
+            || TextId::ConnectWaiting,
+        ],
+    );
+}
+
+// T-1739、C-20: 待っても変わらない結果は、次に試すまで残す（設計書 §3.11 の手順 4）
+#[test]
+fn stopping_keeps_what_is_settled_and_its_remedy() {
+    let d = typical();
+    let all = [d.classic[0].as_str(), d.classic[1].as_str(), d.le.as_str()];
+    for lang in LANGS {
+        for settled in SETTLED {
+            let (mut app, session) = connecting(lang, &all);
+            settle(
+                &mut app,
+                session,
+                &[(all[0], settled.0), (all[1], ConnectState::Failed)],
+            );
+            report(&mut app, session, &id(all[2]), ConnectState::Connecting);
+            push_button(&mut app, lang, TextId::StopConnecting);
+            assert_only_settled_remains(&mut app, lang, settled);
+            // 後始末の知らせが届いても変わらない
+            for device in [all[1], all[2]] {
+                report(&mut app, session, &id(device), ConnectState::Waiting);
+            }
+            finish_connecting(&mut app, session);
+            assert_only_settled_remains(&mut app, lang, settled);
+
+            // 次は、確定していたものも含めて試し直す
+            let effects = push_button(&mut app, lang, TextId::ConnectAgain);
+            assert_eq!(
+                connection(&effects).expect("接続が始まらない").1,
+                all.map(str::to_owned)
+            );
+            assert_shows(&mut app, lang, TextId::ConnectWaiting);
+            assert_nowhere(&mut app, lang, &[settled.1, || TextId::ConnectNotYet]);
+        }
+    }
+}
+
+// T-1739、C-20: 別のデバイスの書き込みで中断したときも同じ
+#[test]
+fn another_write_keeps_what_is_settled_and_its_remedy() {
+    let d = typical();
+    let first = d.classic[0].as_str();
+    for lang in LANGS {
+        for settled in SETTLED {
+            let (mut app, session) = connecting(lang, &[first, &d.le]);
+            settle(&mut app, session, &[(first, settled.0)]);
+            report(&mut app, session, &id(&d.le), ConnectState::Connecting);
+            to_list(&mut app);
+            choose(&mut app, &[&d.classic[1]]);
+            press(&mut app, KeyCode::Enter);
+            let effects = push_button(&mut app, lang, TextId::WriteOnly);
+            assert!(stops_connecting(&effects) && runs_helper(&effects));
+            helper_exits(&mut app, 126, false, false);
+            press(&mut app, KeyCode::Esc);
+            assert!(matches!(app.screen(), ScreenId::Confirm));
+            press(&mut app, KeyCode::Esc);
+            to_result(&mut app);
+            assert_only_settled_remains(&mut app, lang, settled);
+        }
     }
 }
 
@@ -544,6 +1137,72 @@ fn a_connection_made_elsewhere_counts_only_when_the_state_can_be_trusted() {
     app.update(connected_in_bluez(&[&device]));
     let effects = restart_now(&mut app, lang);
     assert_eq!(connection(&effects).expect("接続が始まらない").1, [device]);
+}
+
+// T-1734、C-17: 鍵の拒否の直後は、下位の接続がまだ残っている
+#[test]
+fn a_rejected_key_is_not_taken_as_connected() {
+    let device = typical().le;
+    for lang in LANGS {
+        let rejected_but_linked = || {
+            let mut app = ended(lang, &[(&device, ConnectState::KeyRejected)]);
+            to_list(&mut app);
+            app.update(connected_in_bluez(&[&device]));
+            to_result(&mut app);
+            app
+        };
+        let mut app = rejected_but_linked();
+        assert_shows(&mut app, lang, TextId::ConnectKeyRejected);
+        assert_nowhere(&mut app, lang, &[|| TextId::FirstConnectDone]);
+        assert_quits_only_on_the_second_press(&mut rejected_but_linked(), lang, "鍵の拒否");
+
+        // デスクトップの設定でつなぎ直した場合も、もう一度試せば済みになる
+        let effects = push_button(&mut app, lang, TextId::ConnectAgain);
+        let (session, _) = connection(&effects).expect("接続が始まらない");
+        settle(&mut app, session, &[(&device, ConnectState::Connected)]);
+        finish_connecting(&mut app, session);
+        assert_shows(&mut app, lang, TextId::FirstConnectDone);
+        assert_nowhere(&mut app, lang, &[|| TextId::ConnectKeyRejected]);
+    }
+}
+
+// T-1734、C-18: キーを押して戻した後も、警告が残り続けないようにする
+#[test]
+fn a_device_that_came_back_later_is_no_longer_warned_about() {
+    let d = typical();
+    let kept = d.classic[0].as_str();
+    for lang in LANGS {
+        let mut app = listed(lang, &[kept]);
+        write(&mut app, lang, &[kept, &d.le], TextId::WriteAndRestart);
+        send(
+            &mut app,
+            vec![
+                replaced(&id(kept), "kept", TIME),
+                created(&id(&d.le)),
+                service("restarted"),
+                power("ok"),
+                reconnect(kept, "failed"),
+            ],
+        );
+        let (session, _) = connection(&complete(&mut app)).expect("接続が始まらない");
+        assert_warns(&mut app, lang, TextId::WakeDeviceHelp);
+        // ほかのデバイスの接続を試している間の状態は使わない
+        app.update(connected_in_bluez(&[kept]));
+        assert_shows(&mut app, lang, TextId::WakeDevice);
+
+        settle(&mut app, session, &[(&d.le, ConnectState::Ready)]);
+        finish_connecting(&mut app, session);
+        assert_nowhere(&mut app, lang, &[|| TextId::Reconnected]);
+        to_list(&mut app);
+        app.update(connected_in_bluez(&[kept]));
+        to_result(&mut app);
+        assert_shows(&mut app, lang, TextId::Reconnected);
+        assert_nowhere(
+            &mut app,
+            lang,
+            &[|| TextId::WakeDevice, || TextId::WakeDeviceHelp],
+        );
+    }
 }
 
 // ---- 操作の組み合わせ（設計書 §6 の表） ----

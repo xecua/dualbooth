@@ -377,6 +377,67 @@ fn reconnecting_gives_up_after_three_rounds() {
     assert_eq!(run.one("service")["result"], "restarted");
 }
 
+/// `Connect` は必ず失敗する。`up` には、`Connected` がいつまで true かが入る。
+const LINGERING_BUSCTL: &str = r#"
+PATH=/usr/bin:/bin
+UP=@UP@
+now() { date +%s%N; }
+case "$*" in
+*GetManagedObjects)
+  read -r t <"$UP"
+  if [ "$t" = forever ] || [ "$(now)" -lt "$t" ]; then v=true; else v=false; fi
+  printf '{"type":"a{oa{sa{sv}}}","data":[{"/org/bluez":{}'
+  printf ',"/org/bluez/hci0":{"org.bluez.Adapter1":{"Address":{"type":"s","data":"@ADAPTER@"},"Powered":{"type":"b","data":true}}}'
+  printf ',"/org/bluez/hci0/@OBJECT@":{"org.bluez.Device1":{"Address":{"type":"s","data":"@ADDRESS@"},"Alias":{"type":"s","data":"Example Keyboard"},"Paired":{"type":"b","data":true},"Connected":{"type":"b","data":%s}}}' "$v"
+  printf '}]}\n'
+  ;;
+*" Connect")
+  echo @AFTER_CONNECT@ >"$UP"
+  echo 'Call failed: Host is down' >&2
+  exit 1
+  ;;
+*) exit 1 ;;
+esac
+"#;
+
+/// 接続中だった 1 台が、再起動の後の `Connect` にすべて失敗する。戻り値は、その 1 台の再接続の経過。
+fn reconnections_with_lingering_link(after_connect: &str) -> (Sandbox, Vec<String>) {
+    let sandbox = Sandbox::new();
+    // 下位の接続が残る 4 秒と、待つ 5 秒を区別できる倍率
+    fs::write(sandbox.path().join("time-scale"), "0.1").unwrap();
+    quiet_services(&sandbox);
+    let up = sandbox.path().join("up");
+    fs::write(&up, "forever\n").unwrap();
+    let up = quoted(&up);
+    systemctl(&sandbox, &format!("'{RESTART}') echo 0 >{up} ;;"));
+    let script = LINGERING_BUSCTL
+        .replace("@UP@", &up)
+        .replace("@ADAPTER@", ADAPTER)
+        .replace("@OBJECT@", &format!("dev_{}", LE.replace(':', "_")))
+        .replace("@ADDRESS@", LE)
+        .replace("@AFTER_CONNECT@", after_connect);
+    sandbox.script("busctl", &script);
+    let run = run(&sandbox, &write(vec![classic(CLASSIC2, false)], true));
+    run.assert_done();
+    assert_eq!(run.one("service")["result"], "restarted");
+    assert!(names(&run, "reconnect", "address").iter().all(|a| a == LE));
+    let results = names(&run, "reconnect", "result");
+    (sandbox, results)
+}
+
+// T-1527: 失敗した Connect の後も、下位の接続は約 4 秒残る（設計書 §3.5 の 10）
+#[test]
+fn a_link_that_lingers_after_a_failure_is_not_a_reconnection() {
+    let (sandbox, results) = reconnections_with_lingering_link("$(($(now) + 400000000))");
+    assert!(!results.iter().any(|r| r == "connected"), "{results:?}");
+    assert_eq!(results.last().map(String::as_str), Some("failed"));
+    assert_eq!(connect_calls(&sandbox), 3);
+
+    // 待った後もつながっていれば、接続できたとする
+    let (_, results) = reconnections_with_lingering_link("forever");
+    assert_eq!(results.last().map(String::as_str), Some("connected"));
+}
+
 // T-1516
 #[test]
 fn bluez_that_never_returns_does_not_block_the_end() {

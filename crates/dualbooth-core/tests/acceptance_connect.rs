@@ -13,6 +13,8 @@ use dualbooth_core::connect::{ConnectState, connect_devices};
 use dualbooth_testkit::Sandbox;
 
 const ADAPTER: &str = "0A:1B:2C:00:00:01";
+/// 目印 `off-adapter` を置くと、電源の切れた状態で現れる 2 つ目のアダプター。
+const OFF_ADAPTER: &str = "0A:1B:2C:00:00:02";
 const A: &str = "0A:1B:2C:00:10:01";
 const B: &str = "0A:1B:2C:00:10:02";
 const C: &str = "C0:FF:EE:00:00:04";
@@ -42,12 +44,16 @@ fn fails_with_lingering_link(message: &str) -> String {
     )
 }
 
-/// `count` 回失敗してから成功する。
-fn fails_then_succeeds(count: usize, message: &str) -> String {
+/// `count` 回失敗してから、`then` の動きをする。
+fn fails_first(count: usize, message: &str, then: &str) -> String {
     format!(
-        "echo x >>\"$S/$D.tries\"; if [ \"$(wc -l <\"$S/$D.tries\")\" -le {count} ]; then {}; fi; {SUCCEEDS}",
+        "echo x >>\"$S/$D.tries\"; if [ \"$(wc -l <\"$S/$D.tries\")\" -le {count} ]; then {}; fi; {then}",
         fails(message)
     )
+}
+
+fn fails_then_succeeds(count: usize, message: &str) -> String {
+    fails_first(count, message, SUCCEEDS)
 }
 
 struct Fake(Sandbox);
@@ -73,6 +79,7 @@ impl Fake {
         let script = SCRIPT
             .replace("@STATE@", &state.display().to_string())
             .replace("@ADAPTER@", ADAPTER)
+            .replace("@OFF_ADAPTER@", OFF_ADAPTER)
             .replace("@OBJECTS@", &objects)
             .replace("@CONNECTS@", &connects);
         sandbox.script("busctl", &script);
@@ -90,6 +97,11 @@ impl Fake {
 
     fn is_connected_from_the_start(&self, address: &str) {
         self.mark(&format!("{}.up", object(address)), "forever\n");
+    }
+
+    /// 待っても現れないようにする。
+    fn never_shows(&self, address: &str) {
+        self.mark(&format!("{}.hidden", object(address)), "1000000");
     }
 
     fn calls(&self, method: &str) -> Vec<String> {
@@ -114,8 +126,11 @@ impl Fake {
     }
 
     fn run_until(&self, devices: &[&str], scale: f64, stop: &dyn Fn() -> bool) -> Log {
-        let busctl = Busctl::new(self.0.path().join("busctl"));
-        run_with(Some(&busctl), devices, scale, stop)
+        run_with(Some(&self.busctl()), devices, scale, stop)
+    }
+
+    fn busctl(&self) -> Busctl {
+        Busctl::new(self.0.path().join("busctl"))
     }
 }
 
@@ -139,6 +154,9 @@ linked() {
   read -r t <"$S/$1.up"
   [ "$t" = forever ] || [ "$(now)" -lt "$t" ]
 }
+adapter() {
+  printf ',"/org/bluez/%s":{"org.bluez.Adapter1":{"Address":{"type":"s","data":"%s"},"Powered":{"type":"b","data":%s}}}' "$1" "$2" "$3"
+}
 case "$*" in
 *GetManagedObjects)
   echo x >>"$S/polls"
@@ -149,9 +167,10 @@ case "$*" in
   printf '{"type":"a{oa{sa{sv}}}","data":[{"/org/bluez":{}'
   if [ ! -e "$S/no-adapter" ]; then
     if [ -e "$S/power-off" ]; then p=false; else p=true; fi
-    printf ',"/org/bluez/hci0":{"org.bluez.Adapter1":{"Address":{"type":"s","data":"@ADAPTER@"},"Powered":{"type":"b","data":%s}}}' "$p"
+    adapter hci0 '@ADAPTER@' "$p"
 @OBJECTS@
   fi
+  if [ -e "$S/off-adapter" ]; then adapter hci1 '@OFF_ADAPTER@' false; fi
   printf '}]}\n'
   ;;
 @CONNECTS@
@@ -202,20 +221,36 @@ fn address(text: &str) -> BdAddr {
 
 #[track_caller]
 fn run_with(busctl: Option<&Busctl>, devices: &[&str], scale: f64, stop: &dyn Fn() -> bool) -> Log {
-    let devices: Vec<_> = devices
+    let devices: Vec<_> = devices.iter().map(|device| (ADAPTER, *device)).collect();
+    run_ids(busctl, &devices, scale, stop)
+}
+
+/// `devices` は（アダプター、デバイス）。
+#[track_caller]
+fn run_ids(
+    busctl: Option<&Busctl>,
+    devices: &[(&str, &str)],
+    scale: f64,
+    stop: &dyn Fn() -> bool,
+) -> Log {
+    let ids: Vec<_> = devices
         .iter()
-        .map(|device| (address(ADAPTER), address(device)))
+        .map(|(adapter, device)| (address(adapter), address(device)))
         .collect();
     let mut log = Vec::new();
     let start = Instant::now();
     connect_devices(
         busctl,
-        &devices,
+        &ids,
         scale,
         &|| stop() || start.elapsed() > GUARD,
         &mut |(adapter, device), state| {
-            assert_eq!(adapter.to_string(), ADAPTER);
-            log.push((device.to_string(), name(&state)));
+            let id = (adapter.to_string(), device.to_string());
+            assert!(
+                devices.contains(&(id.0.as_str(), id.1.as_str())),
+                "渡していないデバイス: {id:?}"
+            );
+            log.push((id.1, name(&state)));
         },
     );
     assert!(start.elapsed() < GUARD, "終わらない: {log:?}");
@@ -335,7 +370,7 @@ fn devices_that_bluez_does_not_show_are_not_found() {
     assert!(fake.calls("Connect").is_empty());
 
     let fake = Fake::new(&[(A, SUCCEEDS)]);
-    fake.mark(&format!("{}.hidden", object(A)), "1000000");
+    fake.never_shows(A);
     assert_eq!(fake.run(&[A], FAST).last(A), "NotFound");
     assert!(fake.calls("Connect").is_empty());
 }
@@ -487,6 +522,82 @@ fn stopping_before_the_start_connects_nothing() {
     assert!(fake.calls("Connect").is_empty());
     assert!(fake.calls("Disconnect").is_empty());
     assert!(log.of(A).iter().all(|state| *state == "Waiting"));
+}
+
+// T-1718: 結果が確定したものは、次に試すまで残す（設計書 §3.11 の手順 4）
+#[test]
+fn stopping_keeps_what_is_settled_and_returns_only_the_rest_to_waiting() {
+    let [
+        rejected,
+        unanswered,
+        hidden,
+        powerless,
+        failed,
+        hanging,
+        untried,
+    ] = [
+        "0A:1B:2C:00:10:11",
+        "0A:1B:2C:00:10:12",
+        "0A:1B:2C:00:10:13",
+        "0A:1B:2C:00:10:14",
+        "0A:1B:2C:00:10:15",
+        "0A:1B:2C:00:10:16",
+        "0A:1B:2C:00:10:17",
+    ];
+    // 1 台目の後、BlueZ が 14 回答えない。2 台目は 10 秒（1 秒おきに約 11 回）で諦め、
+    // 3 台目の待ち時間のうちに答えるようになる
+    let goes_silent = format!(
+        "echo $(($(wc -l <\"$S/polls\") + 14)) >\"$S/dead\"; {}",
+        fails(KEY_MISSING)
+    );
+    let fake = Fake::new(&[
+        (rejected, &goes_silent),
+        (unanswered, SUCCEEDS),
+        (hidden, SUCCEEDS),
+        (failed, &fails(HOST_DOWN)),
+        (hanging, HANGS),
+        (untried, SUCCEEDS),
+    ]);
+    fake.never_shows(hidden);
+    fake.mark("off-adapter", "");
+    let devices = [
+        (ADAPTER, rejected),
+        (ADAPTER, unanswered),
+        (ADAPTER, hidden),
+        (OFF_ADAPTER, powerless),
+        (ADAPTER, failed),
+        (ADAPTER, hanging),
+        (ADAPTER, untried),
+    ];
+    let stop = || !fake.read("pid").is_empty();
+    let log = run_ids(Some(&fake.busctl()), &devices, FAST, &stop);
+
+    for (device, settled) in [
+        (rejected, "KeyRejected"),
+        (unanswered, "Unavailable"),
+        (hidden, "NotFound"),
+        (powerless, "PowerOff"),
+    ] {
+        assert_eq!(log.last(device), settled, "{:?}", log.of(device));
+    }
+    assert!(log.of(failed).contains(&"Failed"));
+    assert_eq!(log.last(failed), "Waiting");
+    assert_eq!(log.last(hanging), "Waiting");
+    assert!(log.of(untried).iter().all(|state| *state == "Waiting"));
+    assert_eq!(fake.connected_order(), [rejected, failed, hanging]);
+}
+
+// T-1719: 2 巡目でやめても同じ
+#[test]
+fn stopping_in_a_later_round_keeps_the_rejected_key() {
+    let fake = Fake::new(&[
+        (A, &fails(KEY_MISSING)),
+        (B, &fails_first(1, HOST_DOWN, HANGS)),
+    ]);
+    let log = fake.run_until(&[A, B], FAST, &|| !fake.read("pid").is_empty());
+    assert_eq!(log.last(A), "KeyRejected", "{:?}", log.of(A));
+    assert_eq!(log.last(B), "Waiting");
+    assert_eq!(fake.connected_order(), [A, B, B]);
 }
 
 // T-1717

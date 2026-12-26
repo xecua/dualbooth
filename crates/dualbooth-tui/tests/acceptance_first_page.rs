@@ -165,10 +165,20 @@ enum Scene {
     Connecting,
     Unavailable,
     Pending,
+    /// 鍵の拒否だけ。
+    KeyRejected,
+    /// 「Linux から見えません」だけ。
+    NotFound,
+    /// 1 台目が鍵の拒否、残りが「見えません」。
+    RejectedAndNotFound,
     Done,
+    /// systemd でない環境で一度試し、つながらなかった後。
+    PendingWithoutSystemd,
+    /// systemd でない環境で一度試し、全台が済んだ後。
+    DoneWithoutSystemd,
 }
 
-const SCENES: [Scene; 9] = [
+const SCENES: [Scene; 12] = [
     Scene::WriteOnly,
     Scene::WithoutSystemd,
     Scene::StartFailed,
@@ -177,8 +187,18 @@ const SCENES: [Scene; 9] = [
     Scene::Connecting,
     Scene::Unavailable,
     Scene::Pending,
+    Scene::KeyRejected,
+    Scene::NotFound,
+    Scene::RejectedAndNotFound,
     Scene::Done,
 ];
+
+/// 戻すコマンドが 1 画面目に出る前提（設計書 §8）に当たらない場面。
+const TRIED_WITHOUT_SYSTEMD: [Scene; 2] = [Scene::PendingWithoutSystemd, Scene::DoneWithoutSystemd];
+
+fn all_scenes() -> impl Iterator<Item = Scene> {
+    SCENES.into_iter().chain(TRIED_WITHOUT_SYSTEMD)
+}
 
 impl Scene {
     /// 全体が 1 画面目に出るべき文。
@@ -195,28 +215,73 @@ impl Scene {
             Self::Soon => vec![TextId::FirstConnectSoon],
             Self::Connecting => vec![TextId::FirstConnect],
             Self::Unavailable => vec![TextId::FirstConnectManually],
-            Self::Pending => vec![TextId::FirstConnectPending, TextId::FirstConnectHelp],
-            Self::Done => vec![TextId::FirstConnectDone],
+            Self::Pending | Self::PendingWithoutSystemd => {
+                vec![TextId::FirstConnectPending, TextId::FirstConnectHelp]
+            }
+            Self::KeyRejected => {
+                vec![TextId::FirstConnectKeyRejected, TextId::KeyRejectedHelp]
+            }
+            Self::NotFound => vec![TextId::FirstConnectNotFound],
+            Self::RejectedAndNotFound => vec![
+                TextId::FirstConnectKeyRejected,
+                TextId::KeyRejectedHelp,
+                TextId::FirstConnectNotFound,
+            ],
+            Self::Done | Self::DoneWithoutSystemd => vec![TextId::FirstConnectDone],
         }
+    }
+
+    fn has_systemd(self) -> bool {
+        self != Self::WithoutSystemd && !TRIED_WITHOUT_SYSTEMD.contains(&self)
     }
 
     fn environment(self, elevator: Elevator) -> Environment {
         let mut env = environment_with(elevator, None);
-        env.systemd = self != Self::WithoutSystemd;
+        env.systemd = self.has_systemd();
         env
+    }
+
+    /// 再起動をアプリに任せず、書き込みだけを行う。
+    fn writes_only(self) -> bool {
+        self == Self::WriteOnly || !self.has_systemd()
+    }
+
+    /// 接続の対象が `targets` 台のときに作れるか。
+    fn is_possible_with(self, targets: usize) -> bool {
+        self != Self::RejectedAndNotFound || targets >= 2
+    }
+
+    /// 接続を終えるとき、`index` 台目がなる状態。終えない場面では `None`。
+    fn outcome(self, index: usize) -> Option<ConnectState> {
+        match self {
+            Self::Unavailable => Some(ConnectState::Unavailable),
+            Self::Pending | Self::PendingWithoutSystemd => Some(ConnectState::Failed),
+            Self::KeyRejected => Some(ConnectState::KeyRejected),
+            Self::NotFound => Some(ConnectState::NotFound),
+            Self::RejectedAndNotFound if index == 0 => Some(ConnectState::KeyRejected),
+            Self::RejectedAndNotFound => Some(ConnectState::NotFound),
+            Self::Done | Self::DoneWithoutSystemd => Some(ConnectState::Connected),
+            Self::WriteOnly
+            | Self::WithoutSystemd
+            | Self::StartFailed
+            | Self::PowerOff
+            | Self::Soon
+            | Self::Connecting => None,
+        }
     }
 }
 
 /// 確認画面から書き込み、`scene` まで進める。`results` は書き込みの結果、`targets` は接続の対象。
 fn play(app: &mut App, lang: Lang, scene: Scene, results: Vec<Value>, targets: &[&Id]) {
-    let button = match scene {
-        Scene::WriteOnly | Scene::WithoutSystemd => TextId::WriteOnly,
-        _ => TextId::WriteAndRestart,
+    let button = if scene.writes_only() {
+        TextId::WriteOnly
+    } else {
+        TextId::WriteAndRestart
     };
     start_writing(app, lang, button);
     send(app, results);
     match scene {
-        Scene::WriteOnly | Scene::WithoutSystemd => send(app, vec![service("skipped")]),
+        _ if scene.writes_only() => send(app, vec![service("skipped")]),
         Scene::StartFailed => send(app, vec![service("start_failed")]),
         Scene::PowerOff => send(app, vec![service("restarted"), power("timeout")]),
         _ => send(app, vec![service("restarted"), power("ok")]),
@@ -224,21 +289,22 @@ fn play(app: &mut App, lang: Lang, scene: Scene, results: Vec<Value>, targets: &
     if scene == Scene::Soon {
         return;
     }
-    let effects = complete(app);
-    let state: fn() -> ConnectState = match scene {
-        Scene::WriteOnly | Scene::WithoutSystemd | Scene::StartFailed | Scene::PowerOff => return,
-        Scene::Connecting => {
-            let (session, _) = connection(&effects).expect("接続が始まらない");
-            report(app, session, targets[0], ConnectState::Connecting);
-            return;
-        }
-        Scene::Unavailable => || ConnectState::Unavailable,
-        Scene::Pending => || ConnectState::Failed,
-        _ => || ConnectState::Connected,
-    };
+    let mut effects = complete(app);
+    if TRIED_WITHOUT_SYSTEMD.contains(&scene) {
+        // 手動で再起動したつもりで
+        effects = push_button(app, lang, TextId::ConnectAgain);
+    }
+    if scene == Scene::Connecting {
+        let (session, _) = connection(&effects).expect("接続が始まらない");
+        report(app, session, targets[0], ConnectState::Connecting);
+        return;
+    }
+    if scene.outcome(0).is_none() {
+        return;
+    }
     let (session, _) = connection(&effects).expect("接続が始まらない");
-    for target in targets {
-        report(app, session, target, state());
+    for (index, target) in targets.iter().enumerate() {
+        report(app, session, target, scene.outcome(index).unwrap());
     }
     finish_connecting(app, session);
 }
@@ -286,9 +352,12 @@ fn assert_on_page(app: &mut App, lang: Lang, ids: Vec<TextId>, label: &str) {
 #[test]
 fn what_to_do_now_is_always_on_the_first_page() {
     for lang in LANGS {
-        for scene in SCENES {
+        for scene in all_scenes() {
             for naming in NAMINGS {
                 for (count, failures) in [(1, 0), (3, 0), (3, 2), (50, 0), (50, 1), (50, 49)] {
+                    if !scene.is_possible_with(count - failures) {
+                        continue;
+                    }
                     let (mut app, devices) =
                         result(lang, ColorMode::Ansi16, scene, count, failures, naming);
                     let label = format!("{scene:?} {count} 台（失敗 {failures}）");
@@ -308,9 +377,12 @@ fn what_to_do_now_is_always_on_the_first_page() {
 #[test]
 fn unwritten_devices_are_counted_and_named_on_the_first_page() {
     for lang in LANGS {
-        for scene in SCENES {
+        for scene in all_scenes() {
             for naming in NAMINGS {
                 for (count, failures) in [(3, 1), (3, 2), (50, 1), (50, 49)] {
+                    if !scene.is_possible_with(count - failures) {
+                        continue;
+                    }
                     let (mut app, devices) =
                         result(lang, ColorMode::Ansi16, scene, count, failures, naming);
                     let label = format!("{scene:?} {count} 台（失敗 {failures}）");
@@ -391,6 +463,9 @@ fn a_single_restore_command_is_on_the_first_page() {
         for scene in SCENES {
             for naming in NAMINGS {
                 for count in COUNTS {
+                    if !scene.is_possible_with(count) {
+                        continue;
+                    }
                     let mut app = replaced_result(lang, scene, count, naming, &TIMES[..1]);
                     let label = format!("{scene:?} {count} 台");
                     let mut ids = scene.actions();
@@ -417,6 +492,9 @@ fn several_restore_commands_are_explained_before_they_are_shown() {
     for lang in LANGS {
         for scene in SCENES {
             for count in COUNTS {
+                if !scene.is_possible_with(count) {
+                    continue;
+                }
                 let mut app = replaced_result(lang, scene, count, short_name, &TIMES);
                 let label = format!("{scene:?} {count} 台");
                 let mut ids = scene.actions();
@@ -532,6 +610,7 @@ fn device_states_are_short_enough_for_one_line() {
     for lang in LANGS {
         for id in [
             TextId::ConnectWaiting,
+            TextId::ConnectNotYet,
             TextId::Connecting,
             TextId::Reconnecting,
             TextId::Reconnected,
@@ -557,7 +636,7 @@ fn device_states_are_short_enough_for_one_line() {
 #[test]
 fn new_result_states_are_drawn_in_every_combination() {
     for lang in LANGS {
-        for scene in SCENES {
+        for scene in all_scenes() {
             for is_colored in [true, false] {
                 let color = if is_colored {
                     ColorMode::Ansi16
