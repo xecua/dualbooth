@@ -250,7 +250,14 @@ fn hibernation(root: &Path) -> Option<StaleReason> {
 
 /// マウント済みのファイルシステムのうち、SYSTEM ハイブがあるもの。
 pub fn mounted_windows_drives() -> Vec<PathBuf> {
-    let Ok(mountinfo) = fs::read("/proc/self/mountinfo") else {
+    windows_drives_in(Path::new("/proc/self/mountinfo"))
+}
+
+/// `/proc/self/mountinfo` と同じ書式のファイルに並ぶもののうち、SYSTEM ハイブがあるもの。
+///
+/// ファイルを読めなければ空。
+pub fn windows_drives_in(mountinfo: &Path) -> Vec<PathBuf> {
+    let Ok(mountinfo) = fs::read(mountinfo) else {
         return Vec::new();
     };
     ntfs_mount_points(&mountinfo)
@@ -511,6 +518,7 @@ mod tests {
             41 29 8:4 / /mnt/c rw - fuseblk /dev/sda4 rw\n\
             42 29 8:4 / /mnt/c rw - fuseblk /dev/sda4 rw\n\
             43 29 0:50 / /mnt/net rw - nfs4 host:/ rw\n\
+            44 29 0:51 / /mnt/auto rw - autofs systemd-1 rw,direct\n\
             broken line\n";
         assert_eq!(
             ntfs_mount_points(mountinfo),

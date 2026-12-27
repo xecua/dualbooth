@@ -24,6 +24,8 @@ target/debug/dualbooth-tui
 
 選ぶのは、今 Windows で使えているデバイスだけにしてください。後から Linux でペアリングし直したデバイスを置き換えると、使えなくなるおそれがあります。
 
+Windows では、スマートフォンが「接続済み」と表示されないことがあります。表示だけでは、ペアリングが無効になったとは限りません。Windows からスマートフォンへファイルを送るなどして、実際に使えるかを確かめてください。使えれば、ペアリングし直す必要はありません。
+
 アプリ本体は一般ユーザーの権限で動きます。最初の接続にも、管理者の権限は使いません。`/var/lib/bluetooth` への書き込みとサービスの再起動だけを、補助コマンド `dualbooth-helper` が管理者の権限で行います。補助コマンドは `/usr/libexec/dualbooth/dualbooth-helper` にあればそれを使い、なければ `dualbooth-tui` と同じディレクトリのものを使います。
 
 バックアップは `/var/lib/dualbooth/backups/<日時>/` に作ります。鍵を含むので、不要になったら消してください。
@@ -47,7 +49,7 @@ cargo run -p dualbooth-testkit -- /tmp/dualbooth-sandbox   # 架空のデータ�
 DUALBOOTH_SANDBOX=/tmp/dualbooth-sandbox target/debug/dualbooth-tui
 ```
 
-読み込みの対象には、`/tmp/dualbooth-sandbox/input/` の中のファイルを指定します。検出した C ドライブの候補には実物が出ることがあるので、選ばないでください。
+読み込みの対象には、`/tmp/dualbooth-sandbox/input/` の中のファイルを指定します。C ドライブの候補は `<dir>/mountinfo` から作るので、実機のドライブは出ません。このファイルの行を足したり消したりすると、マウントの変化を試せます。
 
 `<dir>` の中の `systemctl`、`systemd-run`、`busctl`、`elevate` は、置き換えられるシェルスクリプトです。たとえば `systemctl` が 0 以外で終わるようにすると、再起動の失敗を試せます。
 

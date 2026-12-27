@@ -26,4 +26,6 @@ pub use model::{
     Adapter, AddressType, BdAddr, Device, DeviceKeys, DeviceKind, LeKeys, Reason, Secret16, Side,
     Unwritable,
 };
-pub use source::{LoadError, Loaded, Source, StaleReason, load, mounted_windows_drives};
+pub use source::{
+    LoadError, Loaded, Source, StaleReason, load, mounted_windows_drives, windows_drives_in,
+};

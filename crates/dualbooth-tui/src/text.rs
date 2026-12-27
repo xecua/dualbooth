@@ -113,7 +113,8 @@ texts! {
 
     // 場所の指定
     LocationDrive: "C ドライブをマウントした場所を選んでください。", "Choose where the C drive is mounted.";
-    LocationDriveNone: "マウント済みの Windows のドライブは見つかりませんでした。マウントした場所を入力してください。", "No mounted Windows drive was found. Enter where it is mounted.";
+    LocationDriveNone: "マウント済みの Windows のドライブは見つかりませんでした。マウントした場所を入力するか、マウントしてからこの画面に入り直してください。", "No mounted Windows drive was found. Enter where it is mounted, or mount it and open this screen again.";
+    LocationDriveSearching: "Windows のドライブを探しています。マウントした場所を入力することもできます。", "Looking for Windows drives. You can also enter where the drive is mounted.";
     LocationHive: "SYSTEM ハイブのファイルの場所を入力してください。", "Enter the location of the SYSTEM hive file.";
     LocationReg: ".reg ファイルの場所を入力してください。", "Enter the location of the .reg file.";
     LocationInput: "場所を入力", "Enter a location";
@@ -245,7 +246,7 @@ texts! {
     FirstConnectPending: "まだ接続していないデバイスがあります。電源を入れて［もう一度接続する］を選んでください。", "Some devices are not connected yet. Turn them on and choose [Connect again].";
     FirstConnectHelp: "電源が入っていても接続できなければ、Windows で使えるか確かめてください。デスクトップの Bluetooth 設定からも接続できます。", "If a device is on but does not connect, check that it works in Windows. You can also connect it from the Bluetooth settings of your desktop.";
     FirstConnectKeyRejected: "デバイスが鍵を受け付けません。", "A device rejected the key.";
-    KeyRejectedHelp: "Windows でペアリングし直してから、接続情報を読み込み直して、もう一度書き込んでください。", "Pair it again in Windows, then read the keys again in this app and write them once more.";
+    KeyRejectedHelp: "Windows でペアリングし直し、ファイルを使う場合は書き出し直してから、もう一度読み込んで書き込んでください。", "Pair it again in Windows. If you use an exported file, export it again. Then read the keys and write them once more.";
     FirstConnectNotFound: "Linux から見えないデバイスがあります。Bluetooth アダプターがつながっているか確かめてから、［もう一度接続する］を選んでください。", "Some devices are not visible in Linux. Check that the Bluetooth adapter is plugged in, then choose [Connect again].";
     FirstConnectNotFoundManual: "Linux から見えないデバイスがあります。サービスを再起動したか、アダプターがつながっているかを確かめて、［もう一度接続する］を選んでください。", "Some devices are not visible in Linux. Check that the service was restarted and the adapter is plugged in, then choose [Connect again].";
     NotFoundHelp: "Bluetooth アダプターがつながっているか確かめてください。", "Check that the Bluetooth adapter is plugged in.";

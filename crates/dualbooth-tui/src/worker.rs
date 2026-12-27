@@ -13,13 +13,17 @@ use dualbooth_core::bluez::{Busctl, QUERY_TIMEOUT};
 use dualbooth_core::command::{SYSTEM_PATH, find_program};
 use dualbooth_core::elevate::{Elevator, Session, find_helper, helper_command};
 use dualbooth_core::protocol::{self, HelperEvent, Request};
-use dualbooth_core::{LoadError, Source, bluetooth_keyboards, connect_devices, load, query_bluez};
+use dualbooth_core::{
+    LoadError, Source, bluetooth_keyboards, connect_devices, load, mounted_windows_drives,
+    query_bluez, windows_drives_in,
+};
 
 use crate::app::{DeviceId, Event};
 
 pub struct Worker {
     events: Sender<Event>,
     loads: Sender<Source>,
+    drive_searches: Sender<()>,
     connector: Connector,
     sandbox: Option<PathBuf>,
 }
@@ -42,8 +46,9 @@ impl Worker {
         });
         Self {
             connector: Connector::new(events.clone(), sandbox.clone()),
-            events,
+            events: events.clone(),
             loads,
+            drive_searches: spawn_drive_finder(events, sandbox.clone()),
             sandbox,
         }
     }
@@ -65,6 +70,11 @@ impl Worker {
 
     pub fn load(&self, source: Source) {
         let _ = self.loads.send(source);
+    }
+
+    /// C ドライブの候補を調べ直す。たまっている依頼は 1 回にまとめる。
+    pub fn find_drives(&self) {
+        let _ = self.drive_searches.send(());
     }
 
     pub fn query_bluez(&self) {
@@ -122,6 +132,27 @@ impl Worker {
         );
         Session::spawn(command.ok_or_else(missing)?)
     }
+}
+
+/// C ドライブの候補を調べるスレッド。
+///
+/// 応答しないマウントがあっても、画面や読み込みを止めないよう、ほかの処理と分ける。
+/// sandbox では、`<dir>/mountinfo` がなくても実機のドライブを調べない。
+fn spawn_drive_finder(events: Sender<Event>, sandbox: Option<PathBuf>) -> Sender<()> {
+    let (searches, requests) = channel::<()>();
+    thread::spawn(move || {
+        while requests.recv().is_ok() {
+            while requests.try_recv().is_ok() {}
+            let drives = match &sandbox {
+                Some(dir) => windows_drives_in(&dir.join("mountinfo")),
+                None => mounted_windows_drives(),
+            };
+            if events.send(Event::Drives(drives)).is_err() {
+                break;
+            }
+        }
+    });
+    searches
 }
 
 /// 最初の接続を行うスレッド。
@@ -269,7 +300,9 @@ pub fn untrusted_helper(is_sandbox: bool) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use dualbooth_core::ConnectState;
-    use dualbooth_testkit::{FakeBluez, FakeBluezDevice, Sandbox};
+    use dualbooth_testkit::{
+        FakeBluez, FakeBluezDevice, FakeRegistry, HiveFiles, Sandbox, windows_drive,
+    };
 
     const ADAPTER: &str = "0A:1B:2C:00:00:01";
     const DEVICE: &str = "0A:1B:2C:00:00:02";
@@ -366,6 +399,83 @@ mod tests {
         assert_eq!(methods, ["Connect", "Disconnect", "Connect"]);
         connector.wait_until_idle(Duration::from_secs(5));
         assert!(connector.is_busy.try_lock().is_ok());
+    }
+
+    /// SYSTEM ハイブのあるドライブを `name` に作り、その mountinfo の行を返す。
+    fn mounted_drive(sandbox: &Sandbox, name: &str) -> (PathBuf, String) {
+        let path = sandbox.path().join(name);
+        let files = HiveFiles {
+            primary: FakeRegistry::typical().hive(),
+            log1: None,
+            log2: None,
+        };
+        windows_drive(&path, &files, false, None);
+        let line = format!("40 29 8:3 / {} ro - ntfs3 /dev/x ro\n", path.display());
+        (path, line)
+    }
+
+    fn next_drives(events: &Receiver<Event>) -> Vec<PathBuf> {
+        match events.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Event::Drives(drives) => drives,
+            event => panic!("{event:?}"),
+        }
+    }
+
+    #[test]
+    fn the_sandbox_finds_only_its_own_drives() {
+        let sandbox = Sandbox::new();
+        let (sender, events) = channel();
+        let worker = Worker::new(sender, Some(sandbox.path().to_owned()));
+        worker.find_drives();
+        assert_eq!(next_drives(&events), [] as [PathBuf; 0], "mountinfo がない");
+        let mountinfo = sandbox.path().join("mountinfo");
+        let (a, line_a) = mounted_drive(&sandbox, "a");
+        let (b, line_b) = mounted_drive(&sandbox, "b");
+        for (content, expected) in [
+            (line_a.clone() + &line_b, vec![a, b.clone()]),
+            (line_b, vec![b]),
+            (String::new(), vec![]),
+        ] {
+            std::fs::write(&mountinfo, content).unwrap();
+            worker.find_drives();
+            assert_eq!(next_drives(&events), expected);
+        }
+    }
+
+    /// 応答しないマウントを、開いたまま内容が届かない名前付きパイプで再現する。
+    #[test]
+    fn a_hung_drive_does_not_stop_reading_and_requests_are_merged() {
+        let sandbox = Sandbox::new();
+        let mountinfo = sandbox.path().join("mountinfo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&mountinfo)
+            .status();
+        assert!(made.unwrap().success());
+        let (a, line_a) = mounted_drive(&sandbox, "a");
+        let (b, line_b) = mounted_drive(&sandbox, "b");
+        let (sender, events) = channel();
+        let worker = Worker::new(sender, Some(sandbox.path().to_owned()));
+        worker.find_drives();
+        // 読み手が開くまで待つ。
+        let mut pipe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&mountinfo)
+            .unwrap();
+        for _ in 0..3 {
+            worker.find_drives();
+        }
+        worker.load(Source::WindowsDrive(a.clone()));
+        let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(matches!(event, Event::Loaded(Ok(_))), "{event:?}");
+
+        let next = sandbox.path().join("next");
+        std::fs::write(&next, line_b).unwrap();
+        std::fs::rename(&next, &mountinfo).unwrap();
+        io::Write::write_all(&mut pipe, line_a.as_bytes()).unwrap();
+        drop(pipe);
+        assert_eq!(next_drives(&events), [a]);
+        assert_eq!(next_drives(&events), [b], "待っていた分は 1 回にまとめる");
+        assert!(events.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
     #[test]

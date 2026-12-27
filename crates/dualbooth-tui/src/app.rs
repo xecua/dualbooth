@@ -84,6 +84,8 @@ pub enum Event {
     ConnectFinished {
         session: u32,
     },
+    /// C ドライブの候補の全体。
+    Drives(Vec<PathBuf>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +105,8 @@ pub enum Effect {
     },
     /// 最初の接続をやめる。後始末を待たない。
     StopConnecting,
+    /// C ドライブの候補を調べ直す。
+    FindDrives,
 }
 
 /// 接続情報の入手方法。
@@ -470,6 +474,8 @@ pub struct App {
     pub(crate) loading: Option<Source>,
     /// 利用者が待つのをやめた読み込みの数。その結果は、届いても使わない。
     abandoned_loads: usize,
+    /// C ドライブの候補を調べている。
+    pub(crate) is_finding_drives: bool,
     pub(crate) data: Option<Data>,
     selected: BTreeSet<DeviceId>,
     /// 一覧でのフォーカス。アダプターをまたいで数えた番号。
@@ -506,6 +512,7 @@ impl App {
             locations: Default::default(),
             loading: None,
             abandoned_loads: 0,
+            is_finding_drives: false,
             data: None,
             selected: BTreeSet::new(),
             cursor: 0,
@@ -539,7 +546,8 @@ impl App {
 
     pub fn update(&mut self, event: Event) -> Vec<Effect> {
         let (screen, buttons) = (self.current, self.buttons());
-        let effects = self.handle(event);
+        let shown = self.screen();
+        let mut effects = self.handle(event);
         // 経過の更新でボタンが増減しても、フォーカスは同じボタンに保つ。
         let updated = self.buttons();
         if self.current == screen && updated != buttons {
@@ -548,6 +556,14 @@ impl App {
             self.focus = position(focused)
                 .or_else(|| position(Some(&Button::Back)))
                 .unwrap_or(0);
+        }
+        // どこから来ても、場所の指定が前に出るたびに候補を調べ直す。
+        if self.screen() == ScreenId::Location
+            && shown != ScreenId::Location
+            && self.method() == Method::Drive
+        {
+            self.is_finding_drives = true;
+            effects.push(Effect::FindDrives);
         }
         effects
     }
@@ -589,6 +605,10 @@ impl App {
                 state,
             } => {
                 self.on_connect(session, device, state);
+                vec![]
+            }
+            Event::Drives(drives) => {
+                self.on_drives(drives);
                 vec![]
             }
             Event::ConnectFinished { session } => {
@@ -1096,6 +1116,29 @@ impl App {
             _ => {}
         }
         vec![]
+    }
+
+    /// 候補を入れ替える。入力したものには触れず、フォーカスは同じ候補か入力欄に保つ。
+    fn on_drives(&mut self, drives: Vec<PathBuf>) {
+        self.is_finding_drives = false;
+        let before = std::mem::replace(&mut self.env.drives, drives);
+        let after = &self.env.drives;
+        // ほかの方法を選んでいる間にも届く。
+        let method = Method::ALL.iter().position(|&m| m == Method::Drive);
+        let location = &mut self.locations[method.unwrap_or(0)];
+        location.focus = match before.get(location.focus) {
+            // なくなったら入力欄に移す。ほかの候補では、直後の Enter で別のドライブを読み込む。
+            Some(focused) => {
+                let position = after.iter().position(|d| d == focused);
+                position.unwrap_or(after.len())
+            }
+            // 候補がなかったときは、フォーカスを選ぶ余地がなかった。
+            None if before.is_empty() && location.input.is_empty() => 0,
+            None => after.len(),
+        };
+        if location.focus < after.len() {
+            location.is_empty_error = false;
+        }
     }
 
     fn on_paste(&mut self, text: &str) {
@@ -2910,6 +2953,152 @@ mod tests {
         press(&mut app, &[KeyCode::Home, KeyCode::Delete, KeyCode::Delete]);
         assert!(press(&mut app, &[Enter]).is_empty());
         assert!(app.location().is_empty_error);
+    }
+
+    fn drives(app: &mut App, paths: &[&str]) {
+        let effects = app.update(Event::Drives(paths.iter().map(PathBuf::from).collect()));
+        assert_eq!(effects, []);
+    }
+
+    /// 候補が変わっても、選んでいたものを保つ。
+    #[test]
+    fn the_focus_follows_its_drive() {
+        for (before, downs, after, expected) in [
+            // 同じパスに保つ。
+            (&["/a", "/b"][..], 1, &["/b", "/c"][..], Some("/b")),
+            (&["/b"], 0, &["/a", "/b"], Some("/b")),
+            // なくなれば入力欄。直後の Enter で、選んだものと違う候補を読み込ませない。
+            (&["/a", "/b"], 1, &["/a", "/c"], None),
+            (&["/a", "/b"], 1, &["/c"], None),
+            (&["/a"], 0, &[], None),
+            // 入力欄のまま。
+            (&["/a"], 1, &["/a", "/b"], None),
+            (&["/a", "/b"], 2, &["/b"], None),
+            (&["/a"], 1, &[], None),
+            // 候補が 0 件で入力欄が空なら、選ぶ余地がなかった。
+            (&[], 0, &["/a", "/b"], Some("/a")),
+            (&[], 0, &[], None),
+        ] {
+            // 起動したときと同じく、候補のない状態から始める。
+            let mut app = app_with(vec![]);
+            app.env.drives.clear();
+            drives(&mut app, before);
+            press(&mut app, &[Enter]);
+            press(&mut app, &[Down].repeat(downs));
+            drives(&mut app, after);
+            let focused = app.drives().get(app.location().focus);
+            assert_eq!(
+                focused.map(PathBuf::as_path),
+                expected.map(std::path::Path::new),
+                "{before:?} {downs} {after:?}"
+            );
+            assert_eq!(app.is_input_focused(), expected.is_none());
+            assert!(app.location().focus <= after.len());
+        }
+    }
+
+    #[test]
+    fn a_search_lasts_from_the_request_to_the_next_result() {
+        let mut app = app_with(vec![]);
+        assert!(!app.is_finding_drives);
+        for paths in [&[][..], &["/a"]] {
+            assert_eq!(press(&mut app, &[Enter]), [Effect::FindDrives]);
+            assert!(app.is_finding_drives);
+            press(&mut app, &[Down]);
+            assert!(app.is_finding_drives);
+            // ほかの画面に移っても、結果を待っている。
+            press(&mut app, &[Esc]);
+            assert!(app.is_finding_drives);
+            drives(&mut app, paths);
+            assert!(!app.is_finding_drives, "{paths:?}");
+        }
+        // 候補のない方法では調べない。
+        press(&mut app, &[Down, Enter]);
+        assert!(!app.is_finding_drives);
+    }
+
+    #[test]
+    fn the_input_stays_while_the_drives_change() {
+        let mut app = app_with(vec![]);
+        drives(&mut app, &[]);
+        press(&mut app, &[Enter]);
+        app.update(Event::Paste("/あい".into()));
+        press(&mut app, &[KeyCode::Left]);
+        for paths in [&["/a", "/b"][..], &["/b"], &[]] {
+            drives(&mut app, paths);
+            assert!(app.is_input_focused(), "{paths:?}");
+            assert_eq!(app.location().input, "/あい");
+            assert_eq!(app.location().cursor, 2);
+        }
+        press(&mut app, &[KeyCode::Char('x')]);
+        assert_eq!(app.location().input, "/あxい");
+
+        // ほかの方法を選んでいる間に届いても、その方法の入力には触れない。
+        press(&mut app, &[Esc, Down, Enter]);
+        app.update(Event::Paste("/hive".into()));
+        drives(&mut app, &["/a"]);
+        assert!(app.is_input_focused());
+        assert_eq!(app.location().input, "/hive");
+    }
+
+    #[test]
+    fn a_found_drive_replaces_the_request_to_enter_a_location() {
+        let mut app = app_with(vec![]);
+        drives(&mut app, &[]);
+        press(&mut app, &[Enter]);
+        assert!(press(&mut app, &[Enter]).is_empty());
+        assert!(app.location().is_empty_error);
+        drives(&mut app, &[]);
+        assert!(app.location().is_empty_error, "候補がないまま");
+        drives(&mut app, &["/a"]);
+        assert!(!app.location().is_empty_error);
+        assert_eq!(
+            press(&mut app, &[Enter]),
+            [Effect::Load(Source::WindowsDrive("/a".into()))]
+        );
+    }
+
+    #[test]
+    fn a_question_about_the_source_survives_a_change_of_the_drives() {
+        let mut app = at_devices(&[1], &[]);
+        press(&mut app, &[SPACE, Esc, Down]);
+        app.update(Event::Paste("/other".into()));
+        press(&mut app, &[Enter, Right]);
+        drives(&mut app, &["/a", "/b"]);
+        assert_eq!(app.buttons(), [Button::Back, Button::Continue]);
+        assert_eq!(app.focus, 1);
+        assert_eq!(app.selected(), [(ADAPTER, addr(1))]);
+        let other = Source::WindowsDrive("/other".into());
+        assert_eq!(press(&mut app, &[Enter]), [Effect::Load(other)]);
+    }
+
+    #[test]
+    fn drives_are_looked_for_whenever_the_location_appears() {
+        const GUIDE: KeyCode = KeyCode::Char('?');
+        let find = [Effect::FindDrives];
+        let mut app = app_with(vec![]);
+        assert_eq!(press(&mut app, &[Enter]), find, "入手方法から");
+        for event in [
+            Event::Tick,
+            Event::Key(Down.into()),
+            Event::Paste("/".into()),
+        ] {
+            assert_eq!(app.update(event), []);
+        }
+        assert_eq!(press(&mut app, &[GUIDE]), []);
+        assert_eq!(press(&mut app, &[GUIDE]), find, "取得手順から");
+        press(&mut app, &[Enter]);
+        assert_eq!(press(&mut app, &[Esc]), find, "読み込みの取り消し");
+        press(&mut app, &[Enter]);
+        app.update(Event::Loaded(Err(LoadError::Corrupt)));
+        app.update(Event::Loaded(Err(LoadError::Corrupt)));
+        assert_eq!(app.screen(), ScreenId::Error);
+        assert_eq!(press(&mut app, &[Esc]), find, "エラーから");
+        assert_eq!(press(&mut app, &[Esc]), []);
+        // ほかの方法に候補はない。
+        assert_eq!(press(&mut app, &[Down, Enter]), []);
+        let mut app = at_devices(&[1], &[]);
+        assert_eq!(press(&mut app, &[Esc]), find, "一覧から");
     }
 
     #[test]

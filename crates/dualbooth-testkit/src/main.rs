@@ -3,6 +3,7 @@
 //! `cargo run -p dualbooth-testkit -- <dir>`
 
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -35,6 +36,22 @@ fn main() -> ExitCode {
         dir.join("input").display()
     );
     ExitCode::SUCCESS
+}
+
+/// `drive` を NTFS でマウントしたときの、`/proc/self/mountinfo` の行。
+fn mountinfo(drive: &Path) -> Vec<u8> {
+    let drive = drive.canonicalize().expect("作ったばかりのドライブがある");
+    let mut line = b"40 29 8:3 / ".to_vec();
+    for &b in drive.as_os_str().as_bytes() {
+        // 区切りと紛れる文字は、カーネルと同じく 8 進で書く。
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\\') {
+            line.extend(format!("\\{b:03o}").bytes());
+        } else {
+            line.push(b);
+        }
+    }
+    line.extend(b" ro,relatime - ntfs3 /dev/sandbox ro\n");
+    line
 }
 
 fn create(dir: &Path) {
@@ -120,6 +137,8 @@ fn create(dir: &Path) {
     files.log2 = Some(vec![]);
     files.write_to(&input.join("logs-one-empty.hiv"));
     let typical = clean(&FakeRegistry::typical());
-    windows_drive(&input.join("drive"), &typical, false, None);
+    let drive = input.join("drive");
+    windows_drive(&drive, &typical, false, None);
+    fs::write(dir.join("mountinfo"), mountinfo(&drive)).expect("mountinfo を書ける");
     windows_drive(&input.join("hibernated"), &typical, true, Some(b"hibr"));
 }

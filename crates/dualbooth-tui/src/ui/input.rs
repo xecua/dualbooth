@@ -87,6 +87,9 @@ pub(super) fn location(app: &App, mut w: Writer) -> Page {
     }
 
     w.paragraph(match app.method() {
+        Method::Drive if drives.is_empty() && app.is_finding_drives => {
+            TextId::LocationDriveSearching
+        }
         Method::Drive if drives.is_empty() => TextId::LocationDriveNone,
         Method::Drive => TextId::LocationDrive,
         Method::Hive => TextId::LocationHive,

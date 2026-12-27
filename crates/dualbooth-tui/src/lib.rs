@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use dualbooth_core::mounted_windows_drives;
 use ratatui::crossterm::event as terminal_event;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
@@ -52,7 +51,8 @@ pub fn run() -> ExitCode {
         sandbox: sandbox.is_some(),
     };
     let environment = Environment {
-        drives: mounted_windows_drives(),
+        // 応答しないマウントで起動が止まらないよう、後から別スレッドで調べる。
+        drives: vec![],
         elevators: if sandbox.is_some() {
             vec![Elevator::Sandbox]
         } else {
@@ -91,6 +91,7 @@ fn event_loop(mut app: App, config: Config, sandbox: Option<PathBuf>) -> std::io
     signal_hook::flag::register(SIGINT, Arc::clone(&is_interrupted))?;
     let (sender, receiver) = channel();
     let worker = Worker::new(sender, sandbox);
+    worker.find_drives();
     let mut screen = Screen::open()?;
     terminal::watch(Arc::clone(&is_stopping));
     let size = screen.terminal.size()?;
@@ -138,6 +139,7 @@ fn event_loop(mut app: App, config: Config, sandbox: Option<PathBuf>) -> std::io
                     }
                     Effect::Connect { session, devices } => worker.connect(session, devices),
                     Effect::StopConnecting => worker.stop_connecting(),
+                    Effect::FindDrives => worker.find_drives(),
                     Effect::Quit => {
                         worker.finish();
                         return Ok(());
