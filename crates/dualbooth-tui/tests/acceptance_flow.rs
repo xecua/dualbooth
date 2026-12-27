@@ -1,5 +1,9 @@
-//! AC-6、AC-8、AC-10、AC-12、AC-15 の画面の流れ（QA 所有）。期待値は brief.md と設計書 §5.5、§6 による。
+//! 入力、確認、書き込み、エラー、結果の流れ（QA 所有）。
+//!
+//! 期待値は brief.md と設計書（20261227-lazy-modal-ui）の §5.3、§5.5、§6 による。
+//! `T-` と `C-` は前タスクから引き継いだもの、`N-` はこのタスクで足したもの。
 
+mod acceptance_connect_support;
 mod acceptance_support;
 
 use std::fs;
@@ -9,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use acceptance_connect_support::*;
 use acceptance_support::*;
 
 // ---- 入力の指定 ----
@@ -56,78 +61,92 @@ fn detected_drive_can_be_chosen_without_typing() {
 
 // ---- 選択 ----
 
-// T-603
+// N-401（P-6 の「デバイスだけを処理する」を含む。T-603、T-604 の代わり）
 #[test]
-fn nothing_is_selected_at_first_and_zero_cannot_proceed() {
+fn enter_opens_the_confirmation_of_the_focused_device_only() {
+    let d = typical();
     for lang in LANGS {
-        let mut app = app(lang);
-        to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
-        assert!(selected(&app).is_empty());
-        let effects = press(&mut app, KeyCode::Enter);
-        assert!(!runs_helper(&effects));
-        assert!(matches!(app.screen(), ScreenId::Devices));
-        assert_shows(&mut app, lang, TextId::NothingSelected);
+        for device in [&d.classic[0], &d.classic[1], &d.le] {
+            for button in [|| TextId::WriteOnly, || TextId::WriteAndRestart] {
+                let mut app = app(lang);
+                to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
+                to_confirm(&mut app, device);
+                // 要求が 1 台だけで、対象と一致することは start_writing が確かめる
+                start_writing(&mut app, lang, button());
+            }
+        }
     }
 }
 
-// T-604
+// N-402: 複数選択の操作と表示がない
 #[test]
-fn any_combination_can_be_selected() {
-    let devices = typical();
-    let all = [&devices.classic[0], &devices.classic[1], &devices.le];
-    for mask in 1..8usize {
-        let mut app = app(Lang::Ja);
+fn space_and_r_do_nothing_in_the_list() {
+    let d = typical();
+    for lang in LANGS {
+        let mut app = app(lang);
         to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
-        let mut chosen: Vec<String> = (0..3)
-            .filter(|bit| mask & (1 << bit) != 0)
-            .map(|bit| all[bit].clone())
-            .collect();
-        for device in &chosen {
-            select(&mut app, device);
+        focus_device(&mut app, &d.le);
+        let before = screen_lines(&mut app, 80, 24);
+        for code in [KeyCode::Char(' '), KeyCode::Char('r'), KeyCode::Esc] {
+            assert!(press(&mut app, code).is_empty(), "{code:?}");
+            assert_eq!(screen_lines(&mut app, 80, 24), before, "{code:?}");
         }
-        chosen.sort();
-        assert_eq!(selected(&app), chosen);
-        press(&mut app, KeyCode::Enter);
-        assert!(matches!(app.screen(), ScreenId::Confirm));
-        let effects = push_button(&mut app, Lang::Ja, TextId::WriteOnly);
-        let mut written: Vec<String> = request(&effects)["devices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| d["address"].as_str().unwrap().to_owned())
-            .collect();
-        written.sort();
-        assert_eq!(written, chosen, "選んだものだけを書き込む");
+        let screen = before.join("\n");
+        assert!(!screen.contains("[ ]") && !screen.contains("[x]") && !screen.contains("[-]"));
+        assert!(!screen.contains("Space"));
     }
 }
 
 // T-605
 #[test]
-fn unwritable_devices_cannot_be_selected() {
+fn unwritable_devices_do_not_open_the_confirmation_and_tell_why() {
     let registry = FakeRegistry::unwritable();
-    let loaded = loaded(&registry);
-    let writable: Vec<String> = loaded
+    let source = loaded(&registry);
+    let devices: Vec<(String, bool)> = source
         .adapters
         .iter()
         .flat_map(|a| &a.devices)
-        .filter(|d| d.is_writable())
-        .map(|d| d.address.to_string())
+        .map(|d| (d.address.to_string(), d.is_writable()))
         .collect();
-    let total: usize = loaded.adapters.iter().map(|a| a.devices.len()).sum();
-    assert!(!writable.is_empty() && writable.len() < total);
-
-    let mut app = app(Lang::Ja);
-    start_loading(&mut app);
-    deliver(&mut app, loaded, Some(bluez(&[])));
-    assert!(
-        lines(&mut app, 120, 40)
-            .iter()
-            .any(|line| line.contains("[-]"))
-    );
-    for _ in 0..total * 2 {
-        press(&mut app, KeyCode::Char(' '));
-        assert!(selected(&app).iter().all(|d| writable.contains(d)));
-        press(&mut app, KeyCode::Down);
+    assert!(devices.iter().any(|(_, w)| *w) && devices.iter().any(|(_, w)| !*w));
+    let reasons = [
+        TextId::ReasonKeyLength,
+        TextId::ReasonMissing,
+        TextId::ReasonAddressType,
+        TextId::ReasonNotIdentity,
+        TextId::ReasonEncSize,
+    ];
+    for lang in LANGS {
+        let mut app = app(lang);
+        to_devices(&mut app, &registry, Some(bluez(&[])));
+        for (device, is_writable) in &devices {
+            let effects = open_device(&mut app, device);
+            assert!(!runs_helper(&effects));
+            if *is_writable {
+                assert_eq!(app.modals(), [ScreenId::Confirm], "{device}");
+                // 片側だけを書き込む理由も分かる
+                assert!(contains_text(
+                    &whole(&mut app),
+                    text(lang, TextId::OnlyClassic)
+                ));
+                to_main(&mut app);
+                continue;
+            }
+            assert_main(&app);
+            assert_shows(&mut app, lang, TextId::CannotWriteDetail);
+            // 知らせは次のキーで消える。理由は詳細に残る
+            assert_row(&mut app, lang, device, Row::Unwritable);
+            for width in [80, 120] {
+                let detail = detail(&mut app, width);
+                assert!(contains_text(&detail, text(lang, TextId::CannotWrite)));
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|&id| contains_text(&detail, text(lang, id))),
+                    "{device}: 理由がない: {detail}"
+                );
+            }
+        }
     }
 }
 
@@ -142,10 +161,15 @@ fn list_shows_kind_and_linux_status_but_not_other_values() {
             &FakeRegistry::typical(),
             Some(bluez(&[&devices.classic[0]])),
         );
-        assert_shows(&mut app, lang, TextId::KindClassic);
-        assert_shows(&mut app, lang, TextId::KindLe);
-        assert_shows(&mut app, lang, TextId::StatusPaired);
-        assert_shows(&mut app, lang, TextId::StatusNotPaired);
+        let list = joined(&pane(&mut app, Pane::List, 120, 40));
+        for id in [
+            TextId::KindClassic,
+            TextId::KindLe,
+            TextId::StatusPaired,
+            TextId::StatusNotPaired,
+        ] {
+            assert!(contains_text(&list, text(lang, id)), "{id:?}: {list}");
+        }
         let screen = joined(&lines(&mut app, 120, 40));
         assert!(!screen.contains("CentralIRK") && !screen.contains("MasterIRK"));
     }
@@ -164,8 +188,13 @@ fn unknown_linux_status_and_missing_adapter_are_shown() {
         state.adapters.clear();
         to_devices(&mut missing, &FakeRegistry::typical(), Some(state));
         assert_shows(&mut missing, lang, TextId::AdapterMissing);
-        // アダプターを外しているだけのことがあるので、選べる
-        select(&mut missing, &typical().le);
+        // アダプターを外しているだけのことがあるので、書き込める
+        to_confirm(&mut missing, &typical().le);
+        assert!(has_button(&mut missing, lang, TextId::WriteOnly));
+        let whole = whole(&mut missing);
+        for id in [TextId::AdapterMissing, TextId::AdapterMissingEffect] {
+            assert!(contains_text(&whole, text(lang, id)), "{id:?}");
+        }
     }
 }
 
@@ -178,11 +207,12 @@ fn confirmation_of_a_replacement_tells_what_is_lost() {
     for lang in LANGS {
         let mut app = app(lang);
         to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[&device])));
-        to_confirm(&mut app, &[&device]);
+        to_confirm(&mut app, &device);
         for id in [
-            TextId::WillReplace,
-            TextId::ReplaceLoses,
-            TextId::KeepsServices,
+            TextId::ConfirmReplace,
+            TextId::ChooseWorkingInWindows,
+            TextId::RepairedInLinux,
+            TextId::NeedsAuth,
             TextId::WillTrust,
             TextId::WillDisconnectAll,
         ] {
@@ -204,12 +234,16 @@ fn confirmation_of_a_new_device_does_not_mention_replacement() {
     for lang in LANGS {
         let mut app = app(lang);
         to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
-        to_confirm(&mut app, &[&device]);
-        assert_shows(&mut app, lang, TextId::WillCreate);
+        to_confirm(&mut app, &device);
+        assert_shows(&mut app, lang, TextId::ConfirmCreate);
+        assert_shows(&mut app, lang, TextId::ChooseWorkingInWindows);
+        assert_shows(&mut app, lang, TextId::NeedsAuth);
+        assert_shows(&mut app, lang, TextId::WillDisconnectAll);
         assert_shows(&mut app, lang, TextId::WillTrust);
         assert_shows(&mut app, lang, TextId::KindLe);
-        assert_hides(&mut app, lang, TextId::ReplaceLoses);
-        assert_hides(&mut app, lang, TextId::KeepsServices);
+        assert_hides(&mut app, lang, TextId::ConfirmReplace);
+        assert_hides(&mut app, lang, TextId::ConfirmReplaceIfExists);
+        assert_hides(&mut app, lang, TextId::RepairedInLinux);
         let effects = push_button(&mut app, lang, TextId::WriteOnly);
         let request = request(&effects);
         assert_eq!(request["restart"], false);
@@ -223,7 +257,8 @@ fn unknown_status_is_sent_as_a_replacement() {
     let device = typical().le;
     let mut app = app(Lang::Ja);
     to_devices(&mut app, &FakeRegistry::typical(), None);
-    to_confirm(&mut app, &[&device]);
+    to_confirm(&mut app, &device);
+    assert_shows(&mut app, Lang::Ja, TextId::ConfirmReplaceIfExists);
     let effects = push_button(&mut app, Lang::Ja, TextId::WriteAndRestart);
     assert_eq!(request(&effects)["devices"][0]["replace"], true);
 }
@@ -234,11 +269,11 @@ fn confirmation_starts_on_the_safe_side() {
     let device = typical().le;
     let mut app = app(Lang::Ja);
     to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[&device])));
-    to_confirm(&mut app, &[&device]);
+    to_confirm(&mut app, &device);
     let effects = press(&mut app, KeyCode::Enter);
     assert!(!runs_helper(&effects), "初期選択は実行しない側");
-    assert!(matches!(app.screen(), ScreenId::Devices));
-    assert_eq!(selected(&app), [device]);
+    assert_main(&app);
+    assert_eq!(focused(&app), Some(device));
 }
 
 // T-815
@@ -256,11 +291,21 @@ fn keyboard_in_use_is_warned_about() {
                 name: "Example Keyboard".to_owned(),
                 address: Some(addr(&device)),
             }]));
-            to_confirm(&mut app, &[target]);
-            assert_shows(&mut app, lang, TextId::KeyboardInUse);
+            to_confirm(&mut app, target);
+            // 対象かどうかで文が分かれる。どちらも、入力できない時間が分かる（設計書 §5.7、§6.1）
             if is_target {
                 assert_shows(&mut app, lang, TextId::KeyboardIsTarget);
             } else {
+                assert_shows(&mut app, lang, TextId::KeyboardInUse);
+                assert_shows_filled(
+                    &mut app,
+                    lang,
+                    TextId::KeyboardNamed,
+                    match lang {
+                        Lang::Ja => "「Example Keyboard」",
+                        Lang::En => "\"Example Keyboard\"",
+                    },
+                );
                 assert_hides(&mut app, lang, TextId::KeyboardIsTarget);
             }
         }
@@ -279,7 +324,7 @@ fn helper_path_that_others_can_replace_is_shown() {
     };
     let mut app = App::new(config, env);
     to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
-    to_confirm(&mut app, &[&typical().le]);
+    to_confirm(&mut app, &typical().le);
     let screen = joined(&lines(&mut app, 120, 40));
     assert!(screen.contains("/home/example/bin/dualbooth-helper"));
 }
@@ -296,8 +341,9 @@ fn without_systemd_only_manual_restart_is_offered() {
     };
     let mut app = App::new(config, env);
     to_devices(&mut app, &FakeRegistry::typical(), None);
-    to_confirm(&mut app, &[&typical().le]);
-    assert_hides(&mut app, Lang::Ja, TextId::WriteAndRestart);
+    to_confirm(&mut app, &typical().le);
+    assert!(!has_button(&mut app, Lang::Ja, TextId::WriteAndRestart));
+    assert_shows(&mut app, Lang::Ja, TextId::NoSystemd);
     let effects = push_button(&mut app, Lang::Ja, TextId::WriteOnly);
     assert_eq!(request(&effects)["restart"], false);
 }
@@ -341,18 +387,21 @@ fn stale_warning_tells_the_reason_and_lets_the_user_choose() {
             assert!(matches!(going.screen(), ScreenId::Stale));
             assert_shows(&mut going, lang, id());
             assert_shows(&mut going, lang, TextId::FullShutdown);
+            assert_eq!(focused_button(&mut going), text(lang, TextId::Back));
+            // 選ぶまで、一覧は変わらない
+            assert_eq!(going.focused(), None);
             push_button(&mut going, lang, TextId::Continue);
-            assert!(matches!(going.screen(), ScreenId::Devices));
+            assert_main(&going);
+            assert!(going.focused().is_some());
 
             // 戻る
             let mut back = app(lang);
             start_loading(&mut back);
             deliver(&mut back, stale(reason()), Some(bluez(&[])));
             push_button(&mut back, lang, TextId::Back);
-            assert!(!matches!(
-                back.screen(),
-                ScreenId::Devices | ScreenId::Stale
-            ));
+            assert_eq!(back.modals(), [ScreenId::Source, ScreenId::Location]);
+            to_main(&mut back);
+            assert_eq!(back.focused(), None, "捨てた内容が一覧に出ている");
         }
     }
 }
@@ -393,7 +442,7 @@ fn load_errors_tell_the_cause_and_can_be_retried() {
         }
         // 直っていれば先へ進める
         deliver(&mut app, loaded(&FakeRegistry::typical()), Some(bluez(&[])));
-        assert!(matches!(app.screen(), ScreenId::Devices));
+        assert_main(&app);
     }
 }
 
@@ -424,30 +473,34 @@ fn error_screen_goes_back_with_the_entered_path_kept() {
 
 // ---- 補助コマンドの失敗 ----
 
-/// 1 台を選んで［書き込んで再起動］を押したところまで。
-fn launched(lang: Lang, elevators: Vec<Elevator>) -> (App, Value, Vec<String>) {
+/// BLE の 1 台で［書き込んで再起動］を押したところまで。
+fn launched(lang: Lang, elevators: Vec<Elevator>) -> (App, Value) {
     let mut app = app_with(lang, ColorMode::Ansi16, elevators);
     to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
-    to_confirm(&mut app, &[&typical().le]);
+    to_confirm(&mut app, &typical().le);
     let effects = push_button(&mut app, lang, TextId::WriteAndRestart);
-    let chosen = selected(&app);
-    (app, request(&effects), chosen)
+    assert_eq!(app.modals(), [ScreenId::Confirm, ScreenId::Writing]);
+    (app, request(&effects))
 }
 
-/// エラー画面から Esc で、選択を保ったまま確認画面へ戻れること。
+/// エラーから Esc で、同じデバイスの確認へ戻れること。結果は残らない。
 #[track_caller]
-fn assert_esc_returns_to_confirm(app: &mut App, chosen: &[String]) {
-    assert!(matches!(app.screen(), ScreenId::Error));
+fn assert_esc_returns_to_confirm(app: &mut App, lang: Lang) {
+    let device = typical().le;
+    assert_eq!(app.modals(), [ScreenId::Confirm, ScreenId::Error]);
+    assert_eq!(target(app).as_deref(), Some(device.as_str()));
     press(app, KeyCode::Esc);
-    assert!(matches!(app.screen(), ScreenId::Confirm));
-    assert_eq!(selected(app), chosen);
+    assert_eq!(app.modals(), [ScreenId::Confirm]);
+    assert_eq!(target(app).as_deref(), Some(device.as_str()));
+    to_main(app);
+    assert_row(app, lang, &device, Row::Experimental);
 }
 
 // T-1211, C-3
 #[test]
-fn cancelled_authentication_keeps_the_selection() {
+fn cancelled_authentication_returns_to_the_same_confirmation() {
     for lang in LANGS {
-        let (mut app, first, chosen) = launched(lang, vec![Elevator::Pkexec, Elevator::Sudo]);
+        let (mut app, first) = launched(lang, vec![Elevator::Pkexec, Elevator::Sudo]);
         helper_exits(&mut app, 126, false, false);
         assert!(matches!(app.screen(), ScreenId::Error));
         assert_shows(&mut app, lang, TextId::ErrAuthCancelled);
@@ -463,7 +516,7 @@ fn cancelled_authentication_keeps_the_selection() {
             }
         )));
         helper_exits(&mut app, 126, false, false);
-        assert_esc_returns_to_confirm(&mut app, &chosen);
+        assert_esc_returns_to_confirm(&mut app, lang);
     }
 }
 
@@ -471,13 +524,24 @@ fn cancelled_authentication_keeps_the_selection() {
 #[test]
 fn failed_authentication_can_be_retried_or_use_another_elevator() {
     for lang in LANGS {
-        let (mut app, first, _) = launched(lang, vec![Elevator::Pkexec, Elevator::Sudo]);
+        let (mut app, first) = launched(lang, vec![Elevator::Pkexec, Elevator::Sudo]);
         helper_exits(&mut app, 127, false, false);
         assert!(matches!(app.screen(), ScreenId::Error));
         assert_shows(&mut app, lang, TextId::ErrAuthFailed);
         assert_shows(&mut app, lang, TextId::ChooseElevator);
         let effects = press(&mut app, KeyCode::Enter);
         assert_eq!(request(&effects), first, "同じ内容でやり直す");
+
+        helper_exits(&mut app, 127, false, false);
+        push_button(&mut app, lang, TextId::ChooseElevator);
+        let effects = push_button(&mut app, lang, TextId::Retry);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::RunHelper {
+                elevator: Elevator::Sudo,
+                ..
+            }
+        )));
     }
 }
 
@@ -490,7 +554,7 @@ fn elevators_are_used_in_the_given_order() {
     ] {
         let mut app = app_with(Lang::Ja, ColorMode::Ansi16, elevators);
         to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
-        to_confirm(&mut app, &[&typical().le]);
+        to_confirm(&mut app, &typical().le);
         let effects = push_button(&mut app, Lang::Ja, TextId::WriteAndRestart);
         let elevator = effects
             .iter()
@@ -514,30 +578,53 @@ fn elevators_are_used_in_the_given_order() {
 #[test]
 fn helper_of_another_version_is_refused() {
     for lang in LANGS {
-        let (mut app, _, chosen) = launched(lang, vec![Elevator::Sandbox]);
+        let (mut app, _) = launched(lang, vec![Elevator::Sandbox]);
         helper(&mut app, json!({"event": "ready", "version": 2}));
         helper_exits(&mut app, 1, true, false);
         assert_shows(&mut app, lang, TextId::ErrHelperVersion);
-        assert_eq!(selected(&app), chosen);
+        assert_esc_returns_to_confirm(&mut app, lang);
     }
 }
 
 // T-1215
 #[test]
 fn helper_that_dies_midway_is_reported_as_unknown_progress() {
+    let device = typical().le;
     for lang in LANGS {
-        let (mut app, _, _) = launched(lang, vec![Elevator::Sandbox]);
+        let (mut app, _) = launched(lang, vec![Elevator::Sandbox]);
         helper(&mut app, json!({"event": "ready", "version": 1}));
         helper(&mut app, json!({"event": "stage", "name": "writing"}));
-        app.update(Event::HelperExited {
+        let died = Event::HelperExited {
             code: None,
             ready_seen: true,
             done_seen: false,
-        });
+        };
+        app.update(died.clone());
+        // 書けた可能性があるので、エラーではなく結果として残す（設計書 §5.1）
+        assert_eq!(app.modals(), [ScreenId::Result]);
         assert_shows(&mut app, lang, TextId::ErrHelperDied);
-        let screen = joined(&lines(&mut app, 120, 40));
+        assert_shows(&mut app, lang, TextId::ServiceUnknown);
+        let screen = whole(&mut app);
         assert!(screen.contains("systemctl"), "状態を確かめるコマンドを示す");
+        assert!(contains_text(&screen, text(lang, TextId::HintDied)));
+        assert!(has_button(&mut app, lang, TextId::RestartNow));
+        assert!(has_button(&mut app, lang, TextId::Retry));
+        to_main(&mut app);
+        assert_row(&mut app, lang, &device, Row::NeedsRestart);
+        to_result(&mut app, &device);
+        assert_shows(&mut app, lang, TextId::ErrHelperDied);
         assert!(quits(&ctrl_c(&mut app)));
+
+        // 段階を 1 つも知らせずに終わったら、再起動は要らない
+        let (mut app, _) = launched(lang, vec![Elevator::Sandbox]);
+        helper(&mut app, json!({"event": "ready", "version": 1}));
+        app.update(died);
+        assert_eq!(app.modals(), [ScreenId::Result]);
+        assert_shows(&mut app, lang, TextId::ErrHelperDied);
+        assert!(!has_button(&mut app, lang, TextId::RestartNow));
+        assert!(has_button(&mut app, lang, TextId::Retry));
+        to_main(&mut app);
+        assert_row(&mut app, lang, &device, Row::Unknown);
     }
 }
 
@@ -545,7 +632,7 @@ fn helper_that_dies_midway_is_reported_as_unknown_progress() {
 #[test]
 fn failed_preparation_and_rejection_are_explained() {
     for lang in LANGS {
-        let (mut app, first, chosen) = launched(lang, vec![Elevator::Sandbox]);
+        let (mut app, first) = launched(lang, vec![Elevator::Sandbox]);
         helper(&mut app, json!({"event": "ready", "version": 1}));
         helper(
             &mut app,
@@ -555,7 +642,7 @@ fn failed_preparation_and_rejection_are_explained() {
         assert!(matches!(app.screen(), ScreenId::Error));
         assert_shows(&mut app, lang, TextId::ErrPrepare);
         assert!(!joined(&lines(&mut app, 120, 40)).contains("no_space"));
-        assert_eq!(selected(&app), chosen);
+        assert_eq!(target(&app), Some(typical().le));
         let effects = press(&mut app, KeyCode::Enter);
         assert_eq!(request(&effects), first);
 
@@ -566,7 +653,7 @@ fn failed_preparation_and_rejection_are_explained() {
             "duplicate",
             "too_large",
         ] {
-            let (mut app, _, chosen) = launched(lang, vec![Elevator::Sandbox]);
+            let (mut app, _) = launched(lang, vec![Elevator::Sandbox]);
             helper(&mut app, json!({"event": "ready", "version": 1}));
             helper(&mut app, json!({"event": "rejected", "code": code}));
             helper_exits(&mut app, 1, true, false);
@@ -578,7 +665,7 @@ fn failed_preparation_and_rejection_are_explained() {
             };
             assert_shows(&mut app, lang, id);
             assert!(!joined(&lines(&mut app, 120, 40)).contains(code));
-            assert_esc_returns_to_confirm(&mut app, &chosen);
+            assert_esc_returns_to_confirm(&mut app, lang);
         }
     }
 }
@@ -587,107 +674,196 @@ fn failed_preparation_and_rejection_are_explained() {
 #[test]
 fn busy_helper_returns_to_confirmation() {
     for lang in LANGS {
-        let (mut app, _, chosen) = launched(lang, vec![Elevator::Sandbox]);
+        let (mut app, _) = launched(lang, vec![Elevator::Sandbox]);
         helper(&mut app, json!({"event": "ready", "version": 1}));
         helper(&mut app, json!({"event": "busy"}));
         helper_exits(&mut app, 1, true, false);
         assert_shows(&mut app, lang, TextId::ErrBusy);
-        // 設計書は、エラー画面を挟むかどうかまでは決めていない
-        if matches!(app.screen(), ScreenId::Error) {
-            press(&mut app, KeyCode::Esc);
-        }
-        assert!(matches!(app.screen(), ScreenId::Confirm));
-        assert_eq!(selected(&app), chosen);
+        assert_esc_returns_to_confirm(&mut app, lang);
     }
 }
 
-// T-1401
+/// 書き込み中のどのキーでも、閉じず、何も始まらず、理由が出ること。
+#[track_caller]
+fn assert_cannot_be_left(app: &mut App, lang: Lang, below: &[ScreenId]) {
+    for code in [
+        KeyCode::Char('q'),
+        KeyCode::Char('q'),
+        KeyCode::Esc,
+        KeyCode::Enter,
+        KeyCode::Char('?'),
+        KeyCode::Char('o'),
+        KeyCode::Down,
+    ] {
+        assert!(press(app, code).is_empty(), "{code:?}");
+        let modals = app.modals();
+        assert_eq!(modals[..modals.len() - 1], *below, "{code:?}");
+        assert!(matches!(app.screen(), ScreenId::Writing), "{code:?}");
+        let shown = joined(&footer(app, 80, 24));
+        assert!(contains_text(&shown, text(lang, TextId::WritingNoInput)));
+    }
+    assert!(ctrl_c(app).is_empty());
+    assert!(matches!(app.screen(), ScreenId::Writing));
+}
+
+// T-1401、N-901
 #[test]
-fn writing_cannot_be_interrupted_from_the_keyboard() {
-    let (mut app, _, _) = launched(Lang::Ja, vec![Elevator::Sandbox]);
-    helper(&mut app, json!({"event": "ready", "version": 1}));
-    for name in ["stopping", "writing", "starting"] {
-        helper(&mut app, json!({"event": "stage", "name": name}));
-        for code in [KeyCode::Char('q'), KeyCode::Esc, KeyCode::Enter] {
-            let effects = press(&mut app, code);
-            assert!(!quits(&effects) && !runs_helper(&effects));
+fn writing_cannot_be_left_until_the_service_result_arrives() {
+    for lang in LANGS {
+        let (mut app, _) = launched(lang, vec![Elevator::Sandbox]);
+        // 認証待ちの間から
+        assert_cannot_be_left(&mut app, lang, &[ScreenId::Confirm]);
+        helper(&mut app, json!({"event": "ready", "version": 1}));
+        assert_cannot_be_left(&mut app, lang, &[ScreenId::Confirm]);
+        for name in ["stopping", "writing", "starting"] {
+            helper(&mut app, json!({"event": "stage", "name": name}));
+            assert_cannot_be_left(&mut app, lang, &[ScreenId::Confirm]);
         }
-        assert!(!quits(&ctrl_c(&mut app)));
-        assert!(matches!(app.screen(), ScreenId::Writing));
+        helper(&mut app, created(&id(&typical().le)));
+        assert_cannot_be_left(&mut app, lang, &[ScreenId::Confirm]);
+        // 結果が返れば、後処理の間でも閉じられる
+        helper(&mut app, service("restarted"));
+        assert_eq!(app.modals(), [ScreenId::Result]);
+        press(&mut app, KeyCode::Esc);
+        assert_main(&app);
     }
 }
 
-// T-1402
+// T-1402（終わっていない操作がないとき。あるときは C-15）
 #[test]
 fn every_other_screen_can_be_quit() {
-    let device = typical().le;
-    let mut source = app(Lang::Ja);
-    assert!(quits(&press(&mut source, KeyCode::Char('q'))));
+    let d = typical();
+    let q = KeyCode::Char('q');
+    for (name, mut app) in states(Lang::Ja, ColorMode::Ansi16) {
+        if matches!(app.screen(), ScreenId::Writing) {
+            continue;
+        }
+        assert!(quits(&ctrl_c(&mut app)), "{name}: Ctrl+C で終了しない");
+    }
     let mut location = app(Lang::Ja);
-    open_location(&mut location, 1);
-    assert!(quits(&ctrl_c(&mut location)));
+    open_location(&mut location, 0);
+    assert!(quits(&press(&mut location, q)), "候補の上では文字でない");
     let mut loading = app(Lang::Ja);
     start_loading(&mut loading);
-    assert!(quits(&ctrl_c(&mut loading)));
-    let mut devices = app(Lang::Ja);
-    to_devices(&mut devices, &FakeRegistry::typical(), Some(bluez(&[])));
-    assert!(quits(&press(&mut devices, KeyCode::Char('q'))));
-    let mut confirm = app(Lang::Ja);
-    to_devices(&mut confirm, &FakeRegistry::typical(), Some(bluez(&[])));
-    to_confirm(&mut confirm, &[&device]);
-    assert!(quits(&press(&mut confirm, KeyCode::Char('q'))));
+    assert!(quits(&press(&mut loading, q)));
+    let mut source = app(Lang::Ja);
+    assert!(quits(&press(&mut source, q)));
+    let listed = || {
+        let mut app = app(Lang::Ja);
+        to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
+        app
+    };
+    assert!(quits(&press(&mut listed(), q)));
+    let mut confirm = listed();
+    to_confirm(&mut confirm, &d.le);
+    assert!(quits(&press(&mut confirm, q)));
+    let mut guide = listed();
+    press(&mut guide, KeyCode::Char('?'));
+    assert!(quits(&press(&mut guide, q)));
 }
 
-// ---- 結果 ----
+// ---- 進行と結果 ----
 
-/// BLE と Classic を 1 台ずつ選び、`button` で書き込みを始めたところまで。
-fn writing_two(lang: Lang, button: TextId, paired: &[&str]) -> App {
-    let devices = typical();
+/// `device` の書き込みを `button` で始めたところまで。`paired` は登録済みのデバイス。
+fn writing_one(lang: Lang, device: &str, button: TextId, paired: &[&str]) -> App {
     let mut app = app(lang);
     to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(paired)));
-    to_confirm(&mut app, &[&devices.le, &devices.classic[0]]);
+    to_confirm(&mut app, device);
     start_writing(&mut app, lang, button);
     app
+}
+
+// N-501: 1 つのモーダルの中で、認証から最初の接続まで進む
+#[test]
+fn one_modal_leads_from_writing_to_the_first_connection() {
+    let device = typical().classic[0].clone();
+    for lang in LANGS {
+        let mut app = app(lang);
+        to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
+        to_confirm(&mut app, &device);
+        push_button(&mut app, lang, TextId::WriteAndRestart);
+        let steps = [
+            TextId::StepAuth,
+            TextId::StageStop,
+            TextId::StageWrite,
+            TextId::StageStart,
+            TextId::StepConnect,
+        ];
+        // 段階の一覧の、`current` 番目だけが実行中で、その前は完了、後は待機中
+        let assert_steps = |app: &mut App, current: usize| {
+            let lines = lines(app, 80, 24);
+            for (index, step) in steps.into_iter().enumerate() {
+                let state = match index.cmp(&current) {
+                    std::cmp::Ordering::Less => TextId::StageDone,
+                    std::cmp::Ordering::Equal => TextId::StageRunning,
+                    std::cmp::Ordering::Greater => TextId::StageWaiting,
+                };
+                let row = joined(&[text(lang, step), text(lang, state)]);
+                assert!(
+                    lines.iter().any(|line| joined(&[line]).contains(&row)),
+                    "段階 {current}: 「{row}」がない:\n{}",
+                    lines.join("\n")
+                );
+            }
+        };
+        assert_steps(&mut app, 0);
+        helper(&mut app, json!({"event": "ready", "version": 1}));
+        for (index, name) in ["stopping", "writing", "starting"].into_iter().enumerate() {
+            helper(&mut app, json!({"event": "stage", "name": name}));
+            assert_steps(&mut app, index + 1);
+        }
+        send(
+            &mut app,
+            vec![created(&id(&device)), service("restarted"), power("ok")],
+        );
+        assert_eq!(app.modals(), [ScreenId::Result]);
+        assert_eq!(target(&app).as_deref(), Some(device.as_str()));
+        let session = connects(&complete(&mut app), &device);
+        report(&mut app, session, &id(&device), ConnectState::Connecting);
+        assert_steps(&mut app, 4);
+        assert_eq!(app.modals(), [ScreenId::Result]);
+        report(&mut app, session, &id(&device), ConnectState::Connected);
+        finish_connecting(&mut app, session);
+        assert_eq!(app.modals(), [ScreenId::Result]);
+        assert_shows(&mut app, lang, TextId::ServiceRestarted);
+        assert_shows(&mut app, lang, TextId::ResultCreated);
+        assert_shows(&mut app, lang, TextId::FirstConnectDone);
+    }
 }
 
 // T-817
 #[test]
 fn result_shows_the_backup_and_how_to_restore() {
-    let devices = typical();
+    let device = typical().le;
     let script = "/var/lib/dualbooth/backups/20261224T000000Z/restore.sh";
     for lang in LANGS {
-        let mut app = writing_two(
-            lang,
-            TextId::WriteAndRestart,
-            &[&devices.le, &devices.classic[0]],
-        );
-        helper(&mut app, replaced_event(&devices.le, "kept"));
-        helper(
-            &mut app,
-            replaced_event(&devices.classic[0], "dropped_invalid"),
-        );
-        helper(&mut app, json!({"event": "restore", "script": script}));
-        helper(&mut app, json!({"event": "service", "result": "restarted"}));
-        assert!(matches!(app.screen(), ScreenId::Result));
-        helper(&mut app, json!({"event": "power", "result": "ok"}));
-        finish(&mut app);
-        for id in [
-            TextId::BackupAt,
-            TextId::RestoreWith,
-            TextId::ServiceRestarted,
-            TextId::ServicesNotKept,
-            TextId::FirstConnect,
-        ] {
-            assert_shows(&mut app, lang, id);
-        }
-        // 戻すコマンドは 80 桁でも 1 行で読める
-        for (width, height) in SIZES {
-            assert!(
-                lines(&mut app, width, height)
-                    .iter()
-                    .any(|line| line.contains(&format!("sh {script}"))),
-                "{width} 桁で restore.sh のコマンドが 1 行に出ていない"
-            );
+        for services in ["kept", "dropped_invalid"] {
+            let mut app = writing_one(lang, &device, TextId::WriteAndRestart, &[&device]);
+            helper(&mut app, replaced_event(&device, services));
+            helper(&mut app, json!({"event": "restore", "script": script}));
+            helper(&mut app, service("restarted"));
+            assert!(matches!(app.screen(), ScreenId::Result));
+            helper(&mut app, power("ok"));
+            finish(&mut app);
+            for id in [TextId::BackupAt, TextId::RestoreWith] {
+                assert_shows(&mut app, lang, id);
+            }
+            if services == "kept" {
+                assert_shows(&mut app, lang, TextId::ServiceRestarted);
+                assert_hides(&mut app, lang, TextId::ServicesNotKept);
+            } else {
+                assert_shows(&mut app, lang, TextId::ServicesNotKept);
+                assert_shows(&mut app, lang, TextId::FirstConnect);
+            }
+            // 戻すコマンドは 80 桁でも 1 行で読める
+            for (width, height) in SIZES {
+                assert!(
+                    lines(&mut app, width, height)
+                        .iter()
+                        .any(|line| line.contains(&format!("sh {script}"))),
+                    "{width} 桁で restore.sh のコマンドが 1 行に出ていない"
+                );
+            }
         }
     }
 }
@@ -695,40 +871,42 @@ fn result_shows_the_backup_and_how_to_restore() {
 // T-1523
 #[test]
 fn results_of_the_service_are_explained() {
-    let devices = typical();
+    let device = typical().le;
     let command = "systemctlrestartbluetooth";
     for lang in LANGS {
         // 再起動しない
-        let mut app = writing_two(lang, TextId::WriteOnly, &[]);
-        helper(&mut app, device_event(&devices.le, "created"));
-        helper(&mut app, device_event(&devices.classic[0], "created"));
-        helper(&mut app, json!({"event": "service", "result": "skipped"}));
+        let mut app = writing_one(lang, &device, TextId::WriteOnly, &[]);
+        send(&mut app, vec![created(&id(&device)), service("skipped")]);
         finish(&mut app);
+        assert_shows(&mut app, lang, TextId::ServiceSkipped);
         assert_shows(&mut app, lang, TextId::RestartManually);
-        assert_shows(&mut app, lang, TextId::RestartNow);
-        assert!(joined(&lines(&mut app, 120, 40)).contains(command));
+        assert!(has_button(&mut app, lang, TextId::RestartNow));
+        let whole_text = whole(&mut app);
+        assert!(whole_text.contains(command));
+        assert!(contains_text(
+            &whole_text,
+            text(lang, TextId::RestartNowNote)
+        ));
 
         // 停止の失敗。何も書いていない
-        let mut app = writing_two(lang, TextId::WriteAndRestart, &[]);
-        helper(
-            &mut app,
-            json!({"event": "service", "result": "stop_failed"}),
-        );
+        let mut app = writing_one(lang, &device, TextId::WriteAndRestart, &[]);
+        helper(&mut app, service("stop_failed"));
         finish(&mut app);
         assert_shows(&mut app, lang, TextId::ServiceStopFailed);
+        assert_shows(&mut app, lang, TextId::ResultFailed);
+        assert!(whole(&mut app).contains(command));
 
         // 起動の失敗。予約の有無で案内が変わる
         for scheduled in [true, false] {
-            let mut app = writing_two(lang, TextId::WriteAndRestart, &[]);
-            helper(&mut app, device_event(&devices.le, "created"));
-            helper(&mut app, device_event(&devices.classic[0], "created"));
+            let mut app = writing_one(lang, &device, TextId::WriteAndRestart, &[]);
+            helper(&mut app, created(&id(&device)));
             helper(
                 &mut app,
                 json!({"event": "service", "result": "start_failed", "retry_scheduled": scheduled}),
             );
             finish(&mut app);
             assert_shows(&mut app, lang, TextId::ServiceStartFailed);
-            assert!(joined(&lines(&mut app, 120, 40)).contains(command));
+            assert!(whole(&mut app).contains(command));
             if scheduled {
                 assert_shows(&mut app, lang, TextId::StartRetryScheduled);
             } else {
@@ -740,260 +918,298 @@ fn results_of_the_service_are_explained() {
 
 /// 書き込みとサービスの起動が済み、再接続を試している（`done` はまだ）ところまで。
 fn reconnecting(lang: Lang) -> App {
-    let devices = typical();
-    let mut app = writing_two(lang, TextId::WriteAndRestart, &[&devices.le]);
-    helper(&mut app, replaced_event(&devices.le, "kept"));
-    helper(&mut app, device_event(&devices.classic[0], "failed"));
-    helper(&mut app, json!({"event": "service", "result": "restarted"}));
-    helper(&mut app, json!({"event": "power", "result": "ok"}));
-    let trying = json!({"event": "reconnect", "address": devices.le, "result": "trying"});
-    helper(&mut app, trying);
-    assert!(matches!(app.screen(), ScreenId::Result));
+    let device = typical().le;
+    let mut app = writing_one(lang, &device, TextId::WriteAndRestart, &[&device]);
+    send(
+        &mut app,
+        vec![
+            replaced_event(&device, "kept"),
+            service("restarted"),
+            power("ok"),
+            reconnect(&device, "trying"),
+        ],
+    );
+    assert_eq!(app.modals(), [ScreenId::Result]);
     app
 }
 
 // T-1524
 #[test]
-fn reconnection_progress_is_updated_on_the_result_screen() {
+fn reconnection_progress_is_updated_on_the_result() {
     let device = typical().le;
     for lang in LANGS {
         let mut app = reconnecting(lang);
-        assert_shows(&mut app, lang, TextId::Reconnecting);
-        // done までは次の補助コマンドを起動できない（設計書 §3.5）
-        assert!(!has_button(&mut app, lang, TextId::RestartNow));
-        assert!(!has_button(&mut app, lang, TextId::Retry));
-        assert!(!runs_helper(&press(&mut app, KeyCode::Enter)));
-        // 画面を離れることは禁じていない。一覧からは r で結果に戻れる
-        if matches!(app.screen(), ScreenId::Devices) {
-            press(&mut app, KeyCode::Char('r'));
+        assert!(contains_text(
+            &whole(&mut app),
+            text(lang, TextId::Reconnecting)
+        ));
+        // done までは次の補助コマンドを起動できない
+        for button in [TextId::RestartNow, TextId::Retry, TextId::WriteAgain] {
+            assert!(!has_button(&mut app, lang, button), "{button:?}");
         }
-        assert!(matches!(app.screen(), ScreenId::Result));
-        let failed = json!({"event": "reconnect", "address": device, "result": "failed"});
-        helper(&mut app, failed);
-        assert_shows(&mut app, lang, TextId::WakeDevice);
-        let connected = json!({"event": "reconnect", "address": device, "result": "connected"});
-        helper(&mut app, connected);
-        assert_shows(&mut app, lang, TextId::Reconnected);
-        // done を受け取ると、書けなかった 1 台をやり直せる
-        assert!(!has_button(&mut app, lang, TextId::Retry));
+        assert!(!runs_helper(&press(&mut app, KeyCode::Enter)));
+        // 閉じても続き、一覧の Enter で戻れる
+        assert_main(&app);
+        assert_row(&mut app, lang, &device, Row::Finishing);
+        to_result(&mut app, &device);
+        helper(&mut app, reconnect(&device, "failed"));
+        assert!(contains_text(
+            &whole(&mut app),
+            text(lang, TextId::WakeDevice)
+        ));
+        helper(&mut app, reconnect(&device, "connected"));
+        assert!(contains_text(
+            &whole(&mut app),
+            text(lang, TextId::Reconnected)
+        ));
+        assert!(!has_button(&mut app, lang, TextId::WriteAgain));
         finish(&mut app);
-        assert!(has_button(&mut app, lang, TextId::Retry));
+        assert!(has_button(&mut app, lang, TextId::WriteAgain));
         assert!(quits(&press(&mut app, KeyCode::Char('q'))));
 
         // 終了は done の前でもできる
         assert!(quits(&press(&mut reconnecting(lang), KeyCode::Char('q'))));
 
-        // 再起動しなかった場合の「今すぐ再起動」も、done の後にだけ出る
-        let mut app = writing_two(lang, TextId::WriteOnly, &[]);
-        helper(&mut app, device_event(&device, "created"));
-        helper(&mut app, device_event(&typical().classic[0], "created"));
-        helper(&mut app, json!({"event": "service", "result": "skipped"}));
+        // 再起動しなかった場合の［今すぐ再起動］も、done の後にだけ出る
+        let mut app = writing_one(lang, &device, TextId::WriteOnly, &[]);
+        send(&mut app, vec![created(&id(&device)), service("skipped")]);
         assert!(!has_button(&mut app, lang, TextId::RestartNow));
         finish(&mut app);
         assert!(has_button(&mut app, lang, TextId::RestartNow));
     }
 }
 
-// T-1526
+// T-1526、K-8: 後処理の間は、押すとエラーになるボタンを出さない
 #[test]
-fn writing_again_before_done_does_not_start_another_helper() {
+fn another_device_can_be_written_only_after_the_helper_is_done() {
+    let d = typical();
     for lang in LANGS {
-        for button in [|| TextId::WriteAndRestart, || TextId::WriteOnly] {
-            let mut app = reconnecting(lang);
-            press(&mut app, KeyCode::Esc);
-            assert!(matches!(app.screen(), ScreenId::Devices));
-            if selected(&app).is_empty() {
-                select(&mut app, &typical().le);
-            }
-            let chosen = selected(&app);
-            press(&mut app, KeyCode::Enter);
-            assert!(matches!(app.screen(), ScreenId::Confirm));
-            assert!(!runs_helper(&push_button(&mut app, lang, button())));
-            assert_shows(&mut app, lang, TextId::ErrBusy);
-            assert_eq!(selected(&app), chosen);
+        let mut app = reconnecting(lang);
+        to_main(&mut app);
+        to_confirm(&mut app, &d.classic[0]);
+        for button in [TextId::WriteAndRestart, TextId::WriteOnly] {
+            assert!(!has_button(&mut app, lang, button), "{button:?}");
         }
+        assert_shows_filled(&mut app, lang, TextId::ConfirmWaits, &name_of(&d.le));
+        assert_eq!(focused_button(&mut app), text(lang, TextId::Back));
+
+        finish(&mut app);
+        assert_eq!(app.modals(), [ScreenId::Confirm]);
+        for button in [TextId::WriteAndRestart, TextId::WriteOnly] {
+            assert!(has_button(&mut app, lang, button), "{button:?}");
+        }
+        assert_hides(&mut app, lang, TextId::ConfirmWaits);
+        // 現れた直後の Enter で、書き込みが始まらない
+        assert_eq!(focused_button(&mut app), text(lang, TextId::Back));
+        start_writing(&mut app, lang, TextId::WriteAndRestart);
     }
 }
 
 // T-1525
 #[test]
 fn power_that_does_not_return_is_reported() {
+    let device = typical().le;
     for lang in LANGS {
-        let mut app = writing_two(lang, TextId::WriteAndRestart, &[]);
-        helper(&mut app, device_event(&typical().le, "created"));
-        helper(&mut app, device_event(&typical().classic[0], "created"));
-        helper(&mut app, json!({"event": "service", "result": "restarted"}));
-        helper(&mut app, json!({"event": "power", "result": "timeout"}));
+        let mut app = writing_one(lang, &device, TextId::WriteAndRestart, &[]);
+        send(
+            &mut app,
+            vec![
+                created(&id(&device)),
+                service("restarted"),
+                power("timeout"),
+            ],
+        );
+        assert_shows(&mut app, lang, TextId::PowerNotRestored);
         finish(&mut app);
         assert_shows(&mut app, lang, TextId::PowerNotRestored);
     }
 }
 
-// ---- 操作の組み合わせ（設計書 §6 の表） ----
+// ---- やり直しと書き込み直し ----
 
-// C-1
+// N-1101（C-4、C-9、C-10 の代わり）: 失敗した 1 台だけを、確認からやり直す
 #[test]
-fn reloading_the_same_source_keeps_the_selection() {
-    let devices = typical();
-    let mut app = app(Lang::Ja);
-    to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
-    select(&mut app, &devices.le);
-    select(&mut app, &devices.classic[0]);
-    press(&mut app, KeyCode::Esc);
-    assert!(matches!(app.screen(), ScreenId::Location));
-    assert!(load_effect(&press(&mut app, KeyCode::Enter)).is_some());
-    // BLE のデバイスがなくなっていた
-    let mut registry = FakeRegistry::typical();
-    registry.adapters[0].le.clear();
-    deliver(&mut app, loaded(&registry), Some(bluez(&[])));
-    assert_eq!(selected(&app), [devices.classic[0].clone()]);
-}
-
-// C-4
-#[test]
-fn only_failed_devices_stay_selected_for_the_next_try() {
-    let devices = typical();
+fn a_device_that_was_not_written_can_be_retried_through_the_confirmation() {
+    let d = typical();
     for lang in LANGS {
-        let mut app = writing_two(lang, TextId::WriteAndRestart, &[]);
-        helper(&mut app, device_event(&devices.le, "created"));
-        helper(&mut app, device_event(&devices.classic[0], "failed"));
-        helper(&mut app, json!({"event": "service", "result": "restarted"}));
-        assert!(
-            !has_button(&mut app, lang, TextId::Retry),
-            "done を受け取るまでは出さない"
+        // 先に別の 1 台を済ませておく。やり直しの対象に混ざらない
+        let mut app = writing_one(lang, &d.classic[0], TextId::WriteAndRestart, &[]);
+        send(
+            &mut app,
+            vec![
+                created(&id(&d.classic[0])),
+                service("restarted"),
+                power("ok"),
+            ],
         );
+        let session = connects(&complete(&mut app), &d.classic[0]);
+        end_with(&mut app, session, &d.classic[0], ConnectState::Connected);
+        assert!(!has_button(&mut app, lang, TextId::Retry));
+        assert!(has_button(&mut app, lang, TextId::WriteAgain));
+
+        write(&mut app, lang, &d.le, TextId::WriteAndRestart);
+        send(&mut app, vec![failed(&id(&d.le)), service("restarted")]);
+        assert!(!has_button(&mut app, lang, TextId::Retry), "done の前");
         finish(&mut app);
+        assert_shows(&mut app, lang, TextId::ResultFailed);
+        assert!(!has_button(&mut app, lang, TextId::WriteAgain));
+        let effects = push_button(&mut app, lang, TextId::Retry);
+        assert!(!runs_helper(&effects), "確認を通らずに書き込んだ");
+        assert_eq!(app.modals(), [ScreenId::Result, ScreenId::Confirm]);
+        assert_eq!(target(&app).as_deref(), Some(d.le.as_str()));
+        assert_shows(&mut app, lang, TextId::ConfirmCreate);
+        // 確認をやめれば、結果へ戻る
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.modals(), [ScreenId::Result]);
+        to_main(&mut app);
+        assert_row(&mut app, lang, &d.le, Row::NotWritten);
+        assert_row(&mut app, lang, &d.classic[0], Row::Done);
+        to_result(&mut app, &d.le);
         push_button(&mut app, lang, TextId::Retry);
-        assert!(matches!(app.screen(), ScreenId::Devices));
-        assert_eq!(selected(&app), [devices.classic[0].clone()]);
+        let request = start_writing(&mut app, lang, TextId::WriteAndRestart);
+        assert_eq!(request["devices"][0]["replace"], false);
     }
 }
 
-// C-9
+// N-1101: 停止に失敗し、デバイスの結果が届かなかったとき
 #[test]
-fn retry_is_offered_only_when_something_was_not_written() {
-    let devices = typical();
-    // 全台書けた
-    let mut app = writing_two(Lang::Ja, TextId::WriteAndRestart, &[]);
-    helper(&mut app, device_event(&devices.le, "created"));
-    helper(&mut app, device_event(&devices.classic[0], "created"));
-    helper(&mut app, json!({"event": "service", "result": "restarted"}));
-    finish(&mut app);
-    assert!(!has_button(&mut app, Lang::Ja, TextId::Retry));
+fn a_device_without_a_result_is_treated_as_not_written() {
+    let device = typical().le;
+    for lang in LANGS {
+        let mut app = writing_one(lang, &device, TextId::WriteAndRestart, &[]);
+        helper(&mut app, service("stop_failed"));
+        finish(&mut app);
+        assert_shows(&mut app, lang, TextId::ResultFailed);
+        push_button(&mut app, lang, TextId::Retry);
+        assert!(matches!(app.screen(), ScreenId::Confirm));
+        assert_eq!(target(&app), Some(device.clone()));
+    }
+}
 
-    // 停止に失敗し、どのデバイスの結果も届かなかった
-    let mut app = writing_two(Lang::Ja, TextId::WriteAndRestart, &[]);
-    helper(
-        &mut app,
-        json!({"event": "service", "result": "stop_failed"}),
-    );
-    finish(&mut app);
-    push_button(&mut app, Lang::Ja, TextId::Retry);
-    assert!(matches!(app.screen(), ScreenId::Devices));
-    let mut all = vec![devices.le, devices.classic[0].clone()];
-    all.sort();
-    assert_eq!(selected(&app), all);
+// N-1102: 書き直しに失敗しても、前に書いた設定と、戻すコマンドは残る
+#[test]
+fn a_failed_rewrite_keeps_what_was_written_before() {
+    let device = typical().le;
+    for lang in LANGS {
+        let mut app = writing_one(lang, &device, TextId::WriteAndRestart, &[&device]);
+        send(
+            &mut app,
+            vec![
+                replaced(&id(&device), "kept", "20261227T000000Z"),
+                restore("20261227T000000Z"),
+                service("restarted"),
+                power("ok"),
+            ],
+        );
+        finish(&mut app);
+        write(&mut app, lang, &device, TextId::WriteAndRestart);
+        send(&mut app, vec![failed(&id(&device)), service("restarted")]);
+        finish(&mut app);
+        assert_shows(&mut app, lang, TextId::ResultFailed);
+        let whole = whole(&mut app);
+        assert!(contains_text(
+            &whole,
+            text(lang, TextId::ResultStillWritten)
+        ));
+        assert!(whole.contains(&format!("sh{BACKUPS}/20261227T000000Z/restore.sh")));
+        assert!(has_button(&mut app, lang, TextId::Retry));
+    }
 }
 
 // C-5
 #[test]
 fn restarting_later_keeps_the_result_of_writing() {
-    let devices = typical();
+    let device = typical().le;
     for lang in LANGS {
-        let mut app = writing_two(lang, TextId::WriteOnly, &[&devices.le]);
-        helper(&mut app, replaced_event(&devices.le, "kept"));
-        helper(&mut app, device_event(&devices.classic[0], "created"));
-        helper(&mut app, json!({"event": "service", "result": "skipped"}));
+        let mut app = writing_one(lang, &device, TextId::WriteOnly, &[&device]);
+        send(
+            &mut app,
+            vec![replaced_event(&device, "kept"), service("skipped")],
+        );
         finish(&mut app);
         let effects = push_button(&mut app, lang, TextId::RestartNow);
         assert_eq!(
             request(&effects),
             json!({"version": 1, "action": "restart"})
         );
+        assert_eq!(app.modals(), [ScreenId::Result, ScreenId::Writing]);
+        assert_cannot_be_left(&mut app, lang, &[ScreenId::Result]);
         helper(&mut app, json!({"event": "ready", "version": 1}));
-        helper(&mut app, json!({"event": "service", "result": "restarted"}));
+        helper(&mut app, service("restarted"));
+        assert_eq!(app.modals(), [ScreenId::Result]);
         finish(&mut app);
-        assert!(matches!(app.screen(), ScreenId::Result));
+        assert_eq!(target(&app).as_deref(), Some(device.as_str()));
         assert_shows(&mut app, lang, TextId::ServiceRestarted);
         assert_shows(&mut app, lang, TextId::BackupAt);
+        assert_shows(&mut app, lang, TextId::ResultReplaced);
     }
 }
 
-/// 確認画面から送る（アドレス、replace）。
-fn sent_devices(app: &mut App) -> Vec<(String, bool)> {
-    let effects = push_button(app, Lang::Ja, TextId::WriteAndRestart);
-    let mut sent: Vec<_> = request(&effects)["devices"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|device| {
-            (
-                device["address"].as_str().unwrap().to_owned(),
-                device["replace"].as_bool().unwrap(),
-            )
-        })
-        .collect();
-    sent.sort();
-    sent
+// N-1103: 再起動だけの実行で、停止の確認ができなかったとき
+#[test]
+fn a_restart_that_could_not_confirm_the_stop_is_told_apart() {
+    let device = typical().le;
+    for lang in LANGS {
+        let mut app = writing_one(lang, &device, TextId::WriteOnly, &[&device]);
+        send(
+            &mut app,
+            vec![replaced_event(&device, "kept"), service("skipped")],
+        );
+        finish(&mut app);
+        push_button(&mut app, lang, TextId::RestartNow);
+        helper(&mut app, json!({"event": "ready", "version": 1}));
+        helper(&mut app, service("stop_failed"));
+        finish(&mut app);
+        assert_shows(&mut app, lang, TextId::ServiceStopFailedOnly);
+        assert_hides(&mut app, lang, TextId::ServiceStopFailed);
+        assert_shows(&mut app, lang, TextId::ResultReplaced);
+        assert!(!has_button(&mut app, lang, TextId::RestartNow));
+    }
 }
 
 // C-7
 #[test]
 fn already_registered_device_is_confirmed_again_as_a_replacement() {
-    let devices = typical();
-    let mut app = writing_two(Lang::Ja, TextId::WriteAndRestart, &[]);
-    helper(&mut app, device_event(&devices.le, "already_exists"));
-    helper(&mut app, device_event(&devices.classic[0], "created"));
-    helper(&mut app, json!({"event": "service", "result": "restarted"}));
-    finish(&mut app);
-    assert!(matches!(app.screen(), ScreenId::Result));
-    push_button(&mut app, Lang::Ja, TextId::Retry);
-    assert!(matches!(app.screen(), ScreenId::Confirm));
-    assert_shows(&mut app, Lang::Ja, TextId::WillReplace);
-    assert_eq!(
-        sent_devices(&mut app),
-        [(devices.le, true)],
-        "成功した分は送り直さない"
-    );
+    let device = typical().le;
+    for lang in LANGS {
+        let mut app = writing_one(lang, &device, TextId::WriteAndRestart, &[]);
+        send(
+            &mut app,
+            vec![
+                device_event(&device, "already_exists"),
+                service("restarted"),
+            ],
+        );
+        finish(&mut app);
+        assert!(matches!(app.screen(), ScreenId::Result));
+        assert_shows(&mut app, lang, TextId::ResultAlreadyExists);
+        push_button(&mut app, lang, TextId::Retry);
+        assert!(matches!(app.screen(), ScreenId::Confirm));
+        assert_shows(&mut app, lang, TextId::ConfirmReplace);
+        let request = start_writing(&mut app, lang, TextId::WriteAndRestart);
+        assert_eq!(request["devices"][0]["replace"], true);
+    }
 }
 
-// C-10
+// C-8（全種類のモーダルは acceptance_modal.rs の K-10、K-11）
 #[test]
-fn mixed_failures_go_through_the_list() {
-    let devices = typical();
-    let mut app = writing_two(Lang::Ja, TextId::WriteAndRestart, &[]);
-    helper(&mut app, device_event(&devices.le, "already_exists"));
-    helper(&mut app, device_event(&devices.classic[0], "failed"));
-    helper(&mut app, json!({"event": "service", "result": "restarted"}));
-    finish(&mut app);
-    push_button(&mut app, Lang::Ja, TextId::Retry);
-    assert!(matches!(app.screen(), ScreenId::Devices));
-    press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.screen(), ScreenId::Confirm));
-    let mut expected = vec![(devices.le, true), (devices.classic[0].clone(), false)];
-    expected.sort();
-    assert_eq!(sent_devices(&mut app), expected);
-}
-
-// C-8
-#[test]
-fn resizing_and_guide_keep_input_and_selection() {
+fn resizing_and_guide_keep_the_focus() {
     let device = typical().le;
     let mut app = app(Lang::Ja);
     to_devices(&mut app, &FakeRegistry::typical(), Some(bluez(&[])));
-    select(&mut app, &device);
+    focus_device(&mut app, &device);
     for (width, height) in [(79, 24), (80, 23), (1, 1)] {
         app.update(Event::Resize(width, height));
         assert!(matches!(app.screen(), ScreenId::TooSmall));
         app.update(Event::Resize(80, 24));
-        assert!(matches!(app.screen(), ScreenId::Devices));
-        assert_eq!(selected(&app), std::slice::from_ref(&device));
+        assert_main(&app);
+        assert_eq!(focused(&app), Some(device.clone()));
     }
     press(&mut app, KeyCode::Char('?'));
     assert!(matches!(app.screen(), ScreenId::Guide));
     press(&mut app, KeyCode::Esc);
-    assert!(matches!(app.screen(), ScreenId::Devices));
-    assert_eq!(selected(&app), [device]);
+    assert_main(&app);
+    assert_eq!(focused(&app), Some(device));
 }
 
 // ---- 起動 ----

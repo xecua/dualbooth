@@ -1,4 +1,5 @@
-//! AC-19: C ドライブの候補の調べ直し（QA 所有）。期待値は設計書 §3.12、§5.5 による。
+//! P-19: C ドライブの候補の調べ直し（QA 所有）。期待値は brief.md の付録と、設計書（20261227-lazy-modal-ui）の
+//! §6.6 の「P-19 の保ち方」による。
 //!
 //! `App` は `Effect::FindDrives` を返すだけなので、ここから実機のマウントが調べられることはない。
 
@@ -99,7 +100,7 @@ fn assert_quiet_while_open(app: &mut App) {
     assert_eq!(finds(&effects), 0, "画面にいる間に調べた");
 }
 
-/// `method` の場所の指定へ、設計書 §3.12 の入り方ごとに入る。戻り値は（入り方、調べた回数）。
+/// `method` の場所の指定へ、設計書 §6.6 の入り方ごとに入る。戻り値は（入り方、調べた回数）。
 fn entries(method: usize) -> Vec<(&'static str, usize)> {
     let mut results = Vec::new();
     let mut record = |name: &'static str, app: &mut App, effects: Vec<Effect>| {
@@ -151,9 +152,18 @@ fn entries(method: usize) -> Vec<(&'static str, usize)> {
 
     let mut app = loading();
     deliver(&mut app, loaded(&FakeRegistry::typical()), Some(bluez(&[])));
-    assert!(matches!(app.screen(), ScreenId::Devices));
-    let effects = press(&mut app, KeyCode::Esc);
-    record("一覧", &mut app, effects);
+    assert_main(&app);
+    // 選んでいた方法は残っている
+    let effects = press(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.modals(), [ScreenId::Source]);
+    assert_eq!(finds(&effects), 0);
+    let effects = press(&mut app, KeyCode::Enter);
+    record("一覧から開き直す", &mut app, effects);
+    let effects = app.update(Event::Resize(79, 24));
+    assert!(matches!(app.screen(), ScreenId::TooSmall));
+    assert_eq!(finds(&effects), 0);
+    let effects = app.update(Event::Resize(80, 24));
+    record("小さすぎる端末からの復帰", &mut app, effects);
 
     let mut app = loading();
     let error = LoadError::Io(PathBuf::from(A), ErrorKind::Other);
@@ -168,7 +178,7 @@ fn entries(method: usize) -> Vec<(&'static str, usize)> {
 #[test]
 fn drives_are_searched_once_each_time_the_location_screen_comes_forward() {
     let entries = entries(0);
-    assert_eq!(entries.len(), 7);
+    assert_eq!(entries.len(), 8);
     for (name, count) in entries {
         assert_eq!(count, 1, "{name}");
     }
@@ -184,9 +194,9 @@ fn other_methods_never_search_for_drives() {
     }
 }
 
-// ---- 候補の変化（設計書 §3.12 の表） ----
+// ---- 候補の変化 ----
 
-// T-1913: AC-19 の一連の流れ
+// T-1913: P-19 の一連の流れ
 #[test]
 fn a_drive_mounted_later_appears_and_an_unmounted_one_disappears() {
     for lang in LANGS {
@@ -370,79 +380,61 @@ fn an_unfinished_search_is_told_apart_from_finding_nothing() {
 
 // ---- ほかの画面で結果が届いたとき ----
 
-/// `A` を読み込み、BLE の 1 台を選んだ一覧。
-fn selected_in_a(lang: Lang) -> App {
+/// `A` を読み込み、BLE の 1 台にフォーカスした一覧。
+fn focused_in_a(lang: Lang) -> App {
     let mut app = located(lang, &[A]);
     assert_eq!(chosen(&mut app).as_deref(), Some(A));
     // 読み込み中に届いても、読み込みは続く
     found(&mut app, &[A, B]);
     assert!(matches!(app.screen(), ScreenId::Loading));
     deliver(&mut app, loaded(&FakeRegistry::typical()), Some(bluez(&[])));
-    assert!(matches!(app.screen(), ScreenId::Devices));
-    select(&mut app, &typical().le);
+    focus_device(&mut app, &typical().le);
     app
 }
 
-// T-1917
+// T-1917、K-13
 #[test]
-fn a_loaded_list_and_its_selection_outlive_the_drive() {
+fn a_loaded_list_and_an_open_confirmation_outlive_the_drive() {
     let device = typical().le;
     for lang in LANGS {
-        let mut app = selected_in_a(lang);
+        let mut app = focused_in_a(lang);
         found(&mut app, &[]);
-        assert!(matches!(app.screen(), ScreenId::Devices));
-        assert_eq!(selected(&app), std::slice::from_ref(&device));
+        assert_main(&app);
+        assert_eq!(focused(&app).as_deref(), Some(device.as_str()));
         press(&mut app, KeyCode::Char('?'));
         found(&mut app, &[C]);
         assert!(matches!(app.screen(), ScreenId::Guide));
         press(&mut app, KeyCode::Esc);
         // 外した後でも、書き込みへ進める
         press(&mut app, KeyCode::Enter);
-        assert!(matches!(app.screen(), ScreenId::Confirm));
+        assert_eq!(app.modals(), [ScreenId::Confirm]);
         found(&mut app, &[]);
-        assert!(matches!(app.screen(), ScreenId::Confirm));
+        assert_eq!(app.modals(), [ScreenId::Confirm]);
+        assert_eq!(target(&app).as_deref(), Some(device.as_str()));
         press(&mut app, KeyCode::Esc);
-        assert_eq!(selected(&app), std::slice::from_ref(&device));
+        assert_eq!(focused(&app).as_deref(), Some(device.as_str()));
 
-        // ほかの画面にいる間に届いた結果も、場所の指定に反映されている
+        // ほかのモーダルにいる間に届いた結果も、場所の指定に反映されている
         found(&mut app, &[B]);
-        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Enter);
         assert!(matches!(app.screen(), ScreenId::Location));
         assert!(is_listed(&mut app, B) && !is_listed(&mut app, A));
     }
 }
 
-// T-1918
+// N-1501（T-1918 の代わり）: 失うものがないので、別の場所は確かめずに読み込む
 #[test]
-fn the_question_about_another_location_is_not_disturbed() {
+fn another_location_is_read_without_a_question() {
     for lang in LANGS {
-        let asking = || {
-            let mut app = selected_in_a(lang);
-            press(&mut app, KeyCode::Esc);
-            found(&mut app, &[A, B]);
-            press(&mut app, KeyCode::Down);
-            assert_eq!(chosen(&mut app), None, "確かめずに読み込んだ");
-            assert_shows(&mut app, lang, TextId::SwitchSource);
-            app
-        };
-        for drives in [&[] as &[&str], &[C, B, A]] {
-            // 続けると、確かめた場所を読む
-            let mut app = asking();
-            found(&mut app, drives);
-            assert_shows(&mut app, lang, TextId::SwitchSource);
-            let effects = push_button(&mut app, lang, TextId::Continue);
-            match load_effect(&effects) {
-                Some(Source::WindowsDrive(path)) => assert_eq!(path, &PathBuf::from(B)),
-                _ => panic!("確かめた場所を読まない"),
-            }
-
-            // 戻ると、選択は残る。画面は同じなので、調べ直さない
-            let mut app = asking();
-            found(&mut app, drives);
-            let effects = push_button(&mut app, lang, TextId::Back);
-            assert_eq!(finds(&effects), 0);
-            assert!(matches!(app.screen(), ScreenId::Location));
-            assert_eq!(selected(&app), [typical().le]);
-        }
+        let mut app = focused_in_a(lang);
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Enter);
+        found(&mut app, &[A, B]);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(chosen(&mut app).as_deref(), Some(B));
+        assert!(matches!(app.screen(), ScreenId::Loading));
+        // 読み終わるまで、前の一覧とフォーカスは変わらない
+        assert_eq!(focused(&app), Some(typical().le));
     }
 }

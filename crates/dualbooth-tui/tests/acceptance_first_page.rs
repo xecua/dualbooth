@@ -1,5 +1,5 @@
-//! AC-17、AC-18: 結果と確認の画面で、80×24 の 1 画面目に出るもの（QA 所有）。
-//! 期待値は設計書 §6 と、§8 の「1 画面目に出る条件」による。スクロールしない状態で確かめる。
+//! 結果と確認のモーダルで、80×24 の、スクロールしない状態に出るもの（QA 所有）。
+//! 期待値は設計書（20261227-lazy-modal-ui）の §6.4、§6.5 の、内容と行数の表による。
 
 mod acceptance_connect_support;
 mod acceptance_support;
@@ -11,11 +11,11 @@ use acceptance_support::*;
 use ratatui::style::Color;
 use unicode_width::UnicodeWidthStr;
 
-const TIMES: [&str; 2] = ["20261226T000000Z", "20261226T010000Z"];
+const TIME: &str = "20261227T093000Z";
+const HELPER_PATH: &str = "/home/example/bin/dualbooth-helper";
 
-// ---- 台数と名前を変えたデータ ----
+// ---- 名前を変えたデータ ----
 
-/// 台数の表示と紛れないよう、名前には数字を使わない。
 fn letters(index: usize) -> String {
     let letter = |n: usize| char::from(b'A' + u8::try_from(n).unwrap());
     format!("{}{}", letter(index / 26), letter(index % 26))
@@ -33,13 +33,8 @@ fn long_name(index: usize) -> String {
     )
 }
 
-fn same_name(_: usize) -> String {
-    "Example".to_owned()
-}
-
 type Naming = fn(usize) -> String;
 const NAMINGS: [Naming; 2] = [short_name, long_name];
-const COUNTS: [usize; 3] = [1, 3, 50];
 
 /// `count` 台のレジストリ。
 fn registry(count: usize, naming: Naming) -> FakeRegistry {
@@ -114,229 +109,297 @@ fn bluez_of(devices: &[(Id, String)], paired: usize) -> BluezState {
     }
 }
 
-// ---- 画面までの操作 ----
+// ---- 結果の場面 ----
 
-fn environment_with(elevator: Elevator, untrusted_helper: Option<PathBuf>) -> Environment {
-    let mut env = environment(vec![elevator]);
-    env.untrusted_helper = untrusted_helper;
-    env
-}
-
-fn start(lang: Lang, color: ColorMode, env: Environment) -> App {
-    let sandbox = matches!(env.elevators[0], Elevator::Sandbox);
-    let config = Config {
-        lang,
-        color,
-        sandbox,
-    };
-    App::new(config, env)
-}
-
-/// 全台を選んで確認画面へ進む。
-#[track_caller]
-fn confirm_all(app: &mut App, count: usize) {
-    assert!(matches!(app.screen(), ScreenId::Devices));
-    to_top(app);
-    for _ in 0..200 {
-        let before = app.selected().len();
-        if before == count {
-            break;
-        }
-        press(app, KeyCode::Char(' '));
-        if app.selected().len() < before {
-            press(app, KeyCode::Char(' '));
-        }
-        press(app, KeyCode::Down);
-    }
-    assert_eq!(app.selected().len(), count);
-    press(app, KeyCode::Enter);
-    assert!(matches!(app.screen(), ScreenId::Confirm));
-}
-
-/// 結果画面の「今すること」が変わる場面（設計書 §6 の表）。
+/// 結果の「今すること」が変わる場面。`Other` が付くものは、別の 1 台を試行中。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scene {
-    WriteOnly,
-    /// systemd でない環境で、書き込みだけを行った後。
-    WithoutSystemd,
-    StartFailed,
-    PowerOff,
+    ConnectingWithQueue,
     Soon,
-    Connecting,
-    Unavailable,
+    Queued,
     Pending,
-    /// 鍵の拒否だけ。
     KeyRejected,
-    /// 「Linux から見えません」だけ。
     NotFound,
-    /// 1 台目が鍵の拒否、残りが「見えません」。
-    RejectedAndNotFound,
+    PowerOff,
+    Unavailable,
+    WriteOnly,
+    WriteOnlyOther,
+    SoonPowerOff,
+    DiedOther,
+    StartFailed,
+    Died,
+    PendingOther,
+    /// `Services` を引き継いだ。置き換えのときだけある。
+    NoFirstConnect,
     Done,
-    /// systemd でない環境で一度試し、つながらなかった後。
+    /// systemd でない環境で、書き込みだけを行った後、一度試してつながらなかった後、つながった後。
+    WithoutSystemd,
     PendingWithoutSystemd,
-    /// systemd でない環境で一度試し、全台が済んだ後。
     DoneWithoutSystemd,
 }
 
-const SCENES: [Scene; 12] = [
-    Scene::WriteOnly,
-    Scene::WithoutSystemd,
-    Scene::StartFailed,
-    Scene::PowerOff,
+/// §6.5 の行数の表にあるもの（`Done` は、それより短い）。
+const SCENES: [Scene; 17] = [
+    Scene::ConnectingWithQueue,
     Scene::Soon,
-    Scene::Connecting,
-    Scene::Unavailable,
+    Scene::Queued,
     Scene::Pending,
     Scene::KeyRejected,
     Scene::NotFound,
-    Scene::RejectedAndNotFound,
+    Scene::PowerOff,
+    Scene::Unavailable,
+    Scene::WriteOnly,
+    Scene::WriteOnlyOther,
+    Scene::SoonPowerOff,
+    Scene::DiedOther,
+    Scene::StartFailed,
+    Scene::Died,
+    Scene::PendingOther,
+    Scene::NoFirstConnect,
     Scene::Done,
 ];
 
-/// 戻すコマンドが 1 画面目に出る前提（設計書 §8）に当たらない場面。
-const TRIED_WITHOUT_SYSTEMD: [Scene; 2] = [Scene::PendingWithoutSystemd, Scene::DoneWithoutSystemd];
+/// 行数の表にないので、「今すること」だけを確かめるもの。
+const WITHOUT_SYSTEMD: [Scene; 3] = [
+    Scene::WithoutSystemd,
+    Scene::PendingWithoutSystemd,
+    Scene::DoneWithoutSystemd,
+];
 
 fn all_scenes() -> impl Iterator<Item = Scene> {
-    SCENES.into_iter().chain(TRIED_WITHOUT_SYSTEMD)
+    SCENES.into_iter().chain(WITHOUT_SYSTEMD)
 }
 
 impl Scene {
-    /// 全体が 1 画面目に出るべき文。
+    /// 全体が見えるべき文。`{}` には、別の 1 台の名前が入る。
     fn actions(self) -> Vec<TextId> {
+        let restart = || vec![TextId::FirstConnectAfterRestart, TextId::RestartToConnect];
         match self {
-            Self::WriteOnly | Self::StartFailed => {
-                vec![TextId::FirstConnectAfterRestart, TextId::RestartToConnect]
+            Self::ConnectingWithQueue => vec![
+                TextId::FirstConnect,
+                TextId::ConnectingClose,
+                TextId::StopStopsQueue,
+            ],
+            Self::Soon => vec![TextId::FirstConnectSoon, TextId::ConnectingClose],
+            Self::Queued => vec![TextId::FirstConnectQueued],
+            Self::Pending | Self::PendingWithoutSystemd => {
+                vec![TextId::FirstConnectPending, TextId::FirstConnectHelp]
             }
+            Self::PendingOther => vec![
+                TextId::FirstConnectPending,
+                TextId::FirstConnectHelp,
+                TextId::OtherConnecting,
+            ],
+            Self::KeyRejected => vec![TextId::FirstConnectKeyRejected, TextId::KeyRejectedHelp],
+            Self::NotFound => vec![TextId::FirstConnectNotFound],
+            Self::PowerOff => vec![TextId::FirstConnectPowerOff, TextId::PowerNotRestored],
+            Self::Unavailable => vec![TextId::FirstConnectManually, TextId::ConnectCommand],
+            Self::WriteOnly | Self::StartFailed | Self::Died => restart(),
+            Self::WriteOnlyOther | Self::DiedOther => {
+                let mut ids = restart();
+                ids.push(TextId::OtherConnecting);
+                ids
+            }
+            Self::SoonPowerOff => vec![TextId::FirstConnectWait, TextId::PowerNotRestored],
+            Self::NoFirstConnect => vec![TextId::NoFirstConnect],
+            Self::Done | Self::DoneWithoutSystemd => vec![TextId::FirstConnectDone],
             Self::WithoutSystemd => vec![
                 TextId::FirstConnectAfterRestart,
                 TextId::RestartManuallyToConnect,
             ],
-            Self::PowerOff => vec![TextId::FirstConnectPowerOff],
-            Self::Soon => vec![TextId::FirstConnectSoon],
-            Self::Connecting => vec![TextId::FirstConnect],
-            Self::Unavailable => vec![TextId::FirstConnectManually],
-            Self::Pending | Self::PendingWithoutSystemd => {
-                vec![TextId::FirstConnectPending, TextId::FirstConnectHelp]
-            }
-            Self::KeyRejected => {
-                vec![TextId::FirstConnectKeyRejected, TextId::KeyRejectedHelp]
-            }
-            Self::NotFound => vec![TextId::FirstConnectNotFound],
-            Self::RejectedAndNotFound => vec![
-                TextId::FirstConnectKeyRejected,
-                TextId::KeyRejectedHelp,
-                TextId::FirstConnectNotFound,
-            ],
-            Self::Done | Self::DoneWithoutSystemd => vec![TextId::FirstConnectDone],
         }
     }
 
-    fn has_systemd(self) -> bool {
-        self != Self::WithoutSystemd && !TRIED_WITHOUT_SYSTEMD.contains(&self)
+    /// 15 行に収まり、バックアップの場所まで見えるか（§6.5 の表）。
+    fn fits(self) -> bool {
+        !matches!(
+            self,
+            Self::WriteOnlyOther | Self::SoonPowerOff | Self::DiedOther
+        )
     }
 
-    fn environment(self, elevator: Elevator) -> Environment {
-        let mut env = environment_with(elevator, None);
-        env.systemd = self.has_systemd();
-        env
+    /// 手動で再起動するコマンドも、元に戻すコマンドより前に出る場面か。
+    fn needs_restart(self) -> bool {
+        matches!(
+            self,
+            Self::WriteOnly
+                | Self::WriteOnlyOther
+                | Self::StartFailed
+                | Self::Died
+                | Self::DiedOther
+        )
     }
 
-    /// 再起動をアプリに任せず、書き込みだけを行う。
-    fn writes_only(self) -> bool {
-        self == Self::WriteOnly || !self.has_systemd()
-    }
-
-    /// 接続の対象が `targets` 台のときに作れるか。
-    fn is_possible_with(self, targets: usize) -> bool {
-        self != Self::RejectedAndNotFound || targets >= 2
-    }
-
-    /// 接続を終えるとき、`index` 台目がなる状態。終えない場面では `None`。
-    fn outcome(self, index: usize) -> Option<ConnectState> {
+    fn outcome(self) -> Option<ConnectState> {
         match self {
-            Self::Unavailable => Some(ConnectState::Unavailable),
-            Self::Pending | Self::PendingWithoutSystemd => Some(ConnectState::Failed),
+            Self::Pending | Self::PendingOther | Self::PendingWithoutSystemd => {
+                Some(ConnectState::Failed)
+            }
             Self::KeyRejected => Some(ConnectState::KeyRejected),
             Self::NotFound => Some(ConnectState::NotFound),
-            Self::RejectedAndNotFound if index == 0 => Some(ConnectState::KeyRejected),
-            Self::RejectedAndNotFound => Some(ConnectState::NotFound),
+            Self::Unavailable => Some(ConnectState::Unavailable),
             Self::Done | Self::DoneWithoutSystemd => Some(ConnectState::Connected),
-            Self::WriteOnly
-            | Self::WithoutSystemd
-            | Self::StartFailed
-            | Self::PowerOff
-            | Self::Soon
-            | Self::Connecting => None,
+            _ => None,
         }
     }
 }
 
-/// 確認画面から書き込み、`scene` まで進める。`results` は書き込みの結果、`targets` は接続の対象。
-fn play(app: &mut App, lang: Lang, scene: Scene, results: Vec<Value>, targets: &[&Id]) {
-    let button = if scene.writes_only() {
-        TextId::WriteOnly
+/// 書き込みの結果。置き換えなら、バックアップと戻すスクリプトも届く。
+fn written(id: &Id, is_replaced: bool, services: &str) -> Vec<Value> {
+    if is_replaced {
+        vec![replaced(id, services, TIME), restore(TIME)]
     } else {
-        TextId::WriteAndRestart
-    };
-    start_writing(app, lang, button);
-    send(app, results);
-    match scene {
-        _ if scene.writes_only() => send(app, vec![service("skipped")]),
-        Scene::StartFailed => send(app, vec![service("start_failed")]),
-        Scene::PowerOff => send(app, vec![service("restarted"), power("timeout")]),
-        _ => send(app, vec![service("restarted"), power("ok")]),
-    };
-    if scene == Scene::Soon {
-        return;
+        vec![created(id)]
     }
-    let mut effects = complete(app);
-    if TRIED_WITHOUT_SYSTEMD.contains(&scene) {
-        // 手動で再起動したつもりで
-        effects = push_button(app, lang, TextId::ConnectAgain);
-    }
-    if scene == Scene::Connecting {
-        let (session, _) = connection(&effects).expect("接続が始まらない");
-        report(app, session, targets[0], ConnectState::Connecting);
-        return;
-    }
-    if scene.outcome(0).is_none() {
-        return;
-    }
-    let (session, _) = connection(&effects).expect("接続が始まらない");
-    for (index, target) in targets.iter().enumerate() {
-        report(app, session, target, scene.outcome(index).unwrap());
-    }
+}
+
+/// `device` を確認から書き込む。
+#[track_caller]
+fn write_id(app: &mut App, lang: Lang, device: &Id, button: TextId) {
+    write(app, lang, &device.1, button);
+}
+
+/// 別の 1 台を、再起動して試し、つながらなかったところまで。
+fn other_failed(app: &mut App, lang: Lang, other: &Id) {
+    write_id(app, lang, other, TextId::WriteAndRestart);
+    send(app, vec![created(other), service("restarted"), power("ok")]);
+    let (session, _) = connection(&complete(app)).expect("接続が始まらない");
+    report(app, session, other, ConnectState::Failed);
     finish_connecting(app, session);
 }
 
-/// `count` 台のうち末尾の `failures` 台の書き込みに失敗し、残りを新しく登録した結果画面。
+/// 別の 1 台の接続を試しているところにする。
+fn try_other(app: &mut App, lang: Lang, other: &Id) {
+    to_result(app, &other.1);
+    let effects = push_button(app, lang, TextId::ConnectAgain);
+    let (session, _) = connection(&effects).expect("接続が始まらない");
+    report(app, session, other, ConnectState::Connecting);
+}
+
+/// 1 台目を処理して `scene` になった結果。実機と同じ「pkexec sh …」の形にする。
+///
+/// 名前の長さは、確かめる 1 台と、文に名前が出る別の 1 台の両方に効く。
 fn result(
     lang: Lang,
     color: ColorMode,
     scene: Scene,
-    count: usize,
-    failures: usize,
+    is_replaced: bool,
     naming: Naming,
 ) -> (App, Vec<(Id, String)>) {
-    let registry = registry(count, naming);
+    let registry = registry(3, naming);
     let devices = devices(&registry);
-    let mut app = start(lang, color, scene.environment(Elevator::Sandbox));
-    to_devices(&mut app, &registry, Some(bluez_of(&devices, 0)));
-    confirm_all(&mut app, count);
-    let (written, unwritten) = devices.split_at(count - failures);
-    let mut results: Vec<Value> = written.iter().map(|(id, _)| created(id)).collect();
-    results.extend(unwritten.iter().map(|(id, _)| failed(id)));
-    let targets: Vec<&Id> = written.iter().map(|(id, _)| id).collect();
-    play(&mut app, lang, scene, results, &targets);
-    assert!(matches!(app.screen(), ScreenId::Result));
+    let (device, other) = (&devices[0].0, &devices[1].0);
+    let mut env = environment(vec![Elevator::Pkexec]);
+    env.systemd = !WITHOUT_SYSTEMD.contains(&scene);
+    let config = Config {
+        lang,
+        color,
+        sandbox: false,
+    };
+    let mut app = App::new(config, env);
+    let paired = usize::from(is_replaced);
+    to_devices(&mut app, &registry, Some(bluez_of(&devices, paired)));
+    let app_ref = &mut app;
+    let results = written(device, is_replaced, "none");
+    let restarted = |power_result: &str| vec![service("restarted"), power(power_result)];
+    let write_only = |app: &mut App| {
+        write_id(app, lang, device, TextId::WriteOnly);
+        send(app, results.clone());
+        send(app, vec![service("skipped")]);
+        complete(app);
+    };
+    let write_and = |app: &mut App, events: Vec<Value>| {
+        write_id(app, lang, device, TextId::WriteAndRestart);
+        send(app, results.clone());
+        send(app, events);
+    };
+    match scene {
+        Scene::ConnectingWithQueue => {
+            write_id(app_ref, lang, other, TextId::WriteOnly);
+            send(app_ref, vec![created(other), service("skipped")]);
+            complete(app_ref);
+            write_and(app_ref, restarted("ok"));
+            let (session, _) = connection(&complete(app_ref)).expect("接続が始まらない");
+            report(app_ref, session, device, ConnectState::Connecting);
+        }
+        Scene::Soon => write_and(app_ref, restarted("ok")),
+        Scene::SoonPowerOff => write_and(app_ref, restarted("timeout")),
+        Scene::Queued => {
+            write_only(app_ref);
+            write_id(app_ref, lang, other, TextId::WriteAndRestart);
+            send(app_ref, vec![created(other)]);
+            send(app_ref, restarted("ok"));
+            let (session, _) = connection(&complete(app_ref)).expect("接続が始まらない");
+            report(app_ref, session, other, ConnectState::Connecting);
+        }
+        Scene::Pending
+        | Scene::PendingOther
+        | Scene::KeyRejected
+        | Scene::NotFound
+        | Scene::Unavailable
+        | Scene::Done => {
+            write_and(app_ref, restarted("ok"));
+            let (session, _) = connection(&complete(app_ref)).expect("接続が始まらない");
+            report(app_ref, session, device, scene.outcome().unwrap());
+            finish_connecting(app_ref, session);
+            if scene == Scene::PendingOther {
+                other_failed(app_ref, lang, other);
+                try_other(app_ref, lang, other);
+            }
+        }
+        Scene::PowerOff => {
+            write_and(app_ref, restarted("timeout"));
+            assert!(connection(&complete(app_ref)).is_none());
+        }
+        Scene::WriteOnly | Scene::WithoutSystemd => write_only(app_ref),
+        Scene::WriteOnlyOther => {
+            other_failed(app_ref, lang, other);
+            write_only(app_ref);
+            try_other(app_ref, lang, other);
+        }
+        Scene::StartFailed => {
+            write_and(app_ref, vec![service("start_failed")]);
+            complete(app_ref);
+        }
+        Scene::Died => {
+            write_and(app_ref, vec![json!({"event": "stage", "name": "starting"})]);
+            helper_exits(app_ref, 1, true, false);
+        }
+        Scene::DiedOther => {
+            other_failed(app_ref, lang, other);
+            // 再起動を伴わない書き込みなので、別の 1 台はもう一度試せる
+            write_id(app_ref, lang, device, TextId::WriteOnly);
+            send(app_ref, vec![json!({"event": "stage", "name": "writing"})]);
+            send(app_ref, results.clone());
+            helper_exits(app_ref, 1, true, false);
+            try_other(app_ref, lang, other);
+        }
+        Scene::NoFirstConnect => {
+            assert!(is_replaced);
+            write_id(app_ref, lang, device, TextId::WriteAndRestart);
+            send(app_ref, written(device, true, "kept"));
+            send(app_ref, restarted("ok"));
+            assert!(connection(&complete(app_ref)).is_none());
+        }
+        Scene::PendingWithoutSystemd | Scene::DoneWithoutSystemd => {
+            write_only(app_ref);
+            // 手動で再起動したつもりで
+            let effects = push_button(app_ref, lang, TextId::ConnectAgain);
+            let (session, _) = connection(&effects).expect("接続が始まらない");
+            report(app_ref, session, device, scene.outcome().unwrap());
+            finish_connecting(app_ref, session);
+        }
+    }
+    to_result(&mut app, &device.1);
     (app, devices)
 }
 
+/// `ids` の文の全体が、80×24 でスクロールせずに見えること。
 #[track_caller]
-fn assert_on_page(app: &mut App, lang: Lang, ids: Vec<TextId>, label: &str) {
+fn assert_on_page(app: &mut App, lang: Lang, ids: &[TextId], label: &str) {
     let lines = lines(app, 80, 24);
     let page = joined(&lines);
-    for id in ids {
+    for &id in ids {
         let template = text(lang, id);
         assert!(
             contains_text(&page, template),
@@ -346,107 +409,15 @@ fn assert_on_page(app: &mut App, lang: Lang, ids: Vec<TextId>, label: &str) {
     }
 }
 
-// ---- 結果画面 ----
-
-// T-1741
-#[test]
-fn what_to_do_now_is_always_on_the_first_page() {
-    for lang in LANGS {
-        for scene in all_scenes() {
-            for naming in NAMINGS {
-                for (count, failures) in [(1, 0), (3, 0), (3, 2), (50, 0), (50, 1), (50, 49)] {
-                    if !scene.is_possible_with(count - failures) {
-                        continue;
-                    }
-                    let (mut app, devices) =
-                        result(lang, ColorMode::Ansi16, scene, count, failures, naming);
-                    let label = format!("{scene:?} {count} 台（失敗 {failures}）");
-                    assert_on_page(&mut app, lang, scene.actions(), &label);
-                    if scene == Scene::Connecting {
-                        // 1 台目を試しているので、書き込めた全台が残っている
-                        let page = first_page(&mut app);
-                        assert_connecting_now(&page, lang, &devices[0].1, count - failures);
-                    }
-                }
-            }
-        }
-    }
-}
-
-// T-1742
-#[test]
-fn unwritten_devices_are_counted_and_named_on_the_first_page() {
-    for lang in LANGS {
-        for scene in all_scenes() {
-            for naming in NAMINGS {
-                for (count, failures) in [(3, 1), (3, 2), (50, 1), (50, 49)] {
-                    if !scene.is_possible_with(count - failures) {
-                        continue;
-                    }
-                    let (mut app, devices) =
-                        result(lang, ColorMode::Ansi16, scene, count, failures, naming);
-                    let label = format!("{scene:?} {count} 台（失敗 {failures}）");
-                    let lines = lines(&mut app, 80, 24);
-                    let summary = joined(&[text(lang, TextId::SummaryNotWritten)]);
-                    let row = lines
-                        .iter()
-                        .position(|line| joined(&[line]).contains(&summary))
-                        .unwrap_or_else(|| panic!("{label}: 書けなかった台数がない"));
-                    // 名前は、台数と同じ行か次の行に出る（設計書 §6 の順 1 は 2 行まで）
-                    let after_summary = |rows: &[String]| {
-                        let text = joined(rows);
-                        text.split_once(&summary).unwrap().1.to_owned()
-                    };
-                    let count_line = after_summary(&lines[row..=row]);
-                    assert!(
-                        count_line.contains(&failures.to_string()),
-                        "{label}: {count_line}"
-                    );
-                    let line = after_summary(&lines[row..row + 2]);
-                    let unwritten = &devices[count - failures..];
-                    let named = unwritten
-                        .iter()
-                        .filter(|(_, name)| shows_name(&line, name))
-                        .count();
-                    assert!(named >= 1, "{label}: 名前がない: {line}");
-                    if named < failures {
-                        let others = (failures - named).to_string();
-                        assert!(line.contains(&others), "{label}: ほか {others} 台: {line}");
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 全台を置き換えた結果画面。`services` が `kept` なら接続の対象にならない。
-fn replaced_result(lang: Lang, scene: Scene, count: usize, naming: Naming, times: &[&str]) -> App {
-    let registry = registry(count, naming);
-    let devices = devices(&registry);
-    // 実機と同じ「pkexec sh …」の形にする
-    let mut app = start(lang, ColorMode::Ansi16, scene.environment(Elevator::Pkexec));
-    to_devices(&mut app, &registry, Some(bluez_of(&devices, count)));
-    let targets: Vec<&Id> = devices.iter().map(|(id, _)| id).collect();
-    for (index, time) in times.iter().enumerate() {
-        // 最後の 1 回より前は、接続まで終わらせる（systemd でない環境では書き込みだけ）
-        let is_last = index + 1 == times.len();
-        let scene = if is_last || scene == Scene::WithoutSystemd {
-            scene
-        } else {
-            Scene::Done
-        };
-        if matches!(app.screen(), ScreenId::Result) {
-            press(&mut app, KeyCode::Esc);
-        }
-        confirm_all(&mut app, count);
-        let mut results: Vec<Value> = devices
-            .iter()
-            .map(|(id, _)| replaced(id, "none", time))
-            .collect();
-        results.push(restore(time));
-        play(&mut app, lang, scene, results, &targets);
-    }
-    app
+/// `line` が、折り返しも省略もされずに、80×24 の 1 行に見えること。
+#[track_caller]
+fn assert_line_on_page(app: &mut App, line: &str, label: &str) {
+    let lines = lines(app, 80, 24);
+    assert!(
+        lines.iter().any(|l| l.trim_matches(['┃', ' ']) == line),
+        "{label}: 「{line}」が 1 行に見えない\n{}",
+        lines.join("\n")
+    );
 }
 
 fn restore_command(time: &str) -> String {
@@ -455,30 +426,24 @@ fn restore_command(time: &str) -> String {
     command
 }
 
-// T-1743
+// ---- 結果 ----
+
+// T-1741
 #[test]
-fn a_single_restore_command_is_on_the_first_page() {
-    let command = restore_command(TIMES[0]);
+fn what_to_do_now_is_always_on_the_first_page() {
     for lang in LANGS {
-        for scene in SCENES {
+        for scene in all_scenes().filter(|&s| s != Scene::NoFirstConnect) {
             for naming in NAMINGS {
-                for count in COUNTS {
-                    if !scene.is_possible_with(count) {
-                        continue;
-                    }
-                    let mut app = replaced_result(lang, scene, count, naming, &TIMES[..1]);
-                    let label = format!("{scene:?} {count} 台");
-                    let mut ids = scene.actions();
-                    if scene == Scene::PowerOff {
-                        // 電源をどこで入れるかは、この行にしかない
-                        ids.push(TextId::PowerNotRestored);
-                    }
-                    assert_on_page(&mut app, lang, ids, &label);
-                    let lines = lines(&mut app, 80, 24);
+                let (mut app, devices) = result(lang, ColorMode::Ansi16, scene, false, naming);
+                let label = format!("{scene:?}");
+                assert_on_page(&mut app, lang, &scene.actions(), &label);
+                let page = first_page(&mut app);
+                assert!(shows_name(&page, &devices[0].1), "{label}: 名前がない");
+                assert!(page.contains(&devices[0].0.1), "{label}: アドレスがない");
+                if scene.actions().contains(&TextId::OtherConnecting) || scene == Scene::Queued {
                     assert!(
-                        lines.iter().any(|line| line.contains(&command)),
-                        "{label}: 戻すコマンドの全体がない\n{}",
-                        lines.join("\n")
+                        shows_name(&page, &devices[1].1),
+                        "{label}: 試行中のデバイスの名前がない"
                     );
                 }
             }
@@ -486,43 +451,89 @@ fn a_single_restore_command_is_on_the_first_page() {
     }
 }
 
-// T-1744
+// T-1743
 #[test]
-fn several_restore_commands_are_explained_before_they_are_shown() {
+fn the_undo_command_and_the_backup_are_on_the_first_page() {
+    let command = restore_command(TIME);
     for lang in LANGS {
         for scene in SCENES {
-            for count in COUNTS {
-                if !scene.is_possible_with(count) {
-                    continue;
+            for naming in NAMINGS {
+                let (mut app, _) = result(lang, ColorMode::Ansi16, scene, true, naming);
+                let label = format!("{scene:?}");
+                assert_on_page(&mut app, lang, &scene.actions(), &label);
+                assert_line_on_page(&mut app, &command, &label);
+                if scene.needs_restart() {
+                    assert_line_on_page(&mut app, "pkexec systemctl restart bluetooth", &label);
                 }
-                let mut app = replaced_result(lang, scene, count, short_name, &TIMES);
-                let label = format!("{scene:?} {count} 台");
-                let mut ids = scene.actions();
-                ids.push(TextId::RestoreManyBelow);
-                assert_on_page(&mut app, lang, ids, &label);
-                let page = first_page(&mut app);
-                if page.contains("restore.sh") {
-                    let order = text(lang, TextId::RestoreInOrder);
+                if scene.fits() {
+                    assert_line_on_page(&mut app, &format!("{BACKUPS}/{TIME}"), &label);
+                } else {
+                    // 見えていなければ、続きがあることが分かり、下にはある
+                    let page = first_page(&mut app);
+                    let hint = joined(&[text(lang, TextId::MoreBelow)]);
+                    let backup = format!("{BACKUPS}/{TIME}");
                     assert!(
-                        contains_text(&page, order),
-                        "{label}: 説明なしにコマンドだけが見えている"
+                        page.contains(&hint) || page.matches(&backup).count() == 2,
+                        "{label}: {page}"
                     );
+                    let whole = whole(&mut app);
+                    assert!(contains_text(&whole, text(lang, TextId::BackupAt)));
                 }
-                // 下には、説明に続いて新しい順にすべてある
-                let whole = whole(&mut app);
-                let at = |needle: &str| {
-                    whole
-                        .find(&joined(&[needle]))
-                        .unwrap_or_else(|| panic!("{label}: {needle} がない"))
-                };
-                let newest = at(&restore_command(TIMES[1]));
-                let oldest = at(&restore_command(TIMES[0]));
-                assert!(newest < oldest, "{label}: 新しい順でない");
-                assert!(contains_text(
-                    &whole[..newest],
-                    text(lang, TextId::RestoreInOrder)
-                ));
             }
+        }
+    }
+}
+
+// N-1002（T-1744 の代わり）: 最初の設定に戻すコマンドは、最も古い 1 つ
+#[test]
+fn the_command_to_return_to_the_original_settings_comes_first() {
+    let times = ["20261227T010000Z", "20261227T020000Z", "20261227T030000Z"];
+    for lang in LANGS {
+        for is_created_here in [false, true] {
+            let registry = registry(1, short_name);
+            let devices = devices(&registry);
+            let device = &devices[0].0;
+            let mut app = app_with(lang, ColorMode::Ansi16, vec![Elevator::Pkexec]);
+            let paired = usize::from(!is_created_here);
+            to_devices(&mut app, &registry, Some(bluez_of(&devices, paired)));
+            let mut results = Vec::new();
+            if is_created_here {
+                results.push(vec![created(device)]);
+            }
+            results.extend(times.map(|t| vec![replaced(device, "kept", t), restore(t)]));
+            for result in results {
+                write_id(&mut app, lang, device, TextId::WriteAndRestart);
+                send(&mut app, result);
+                send(&mut app, vec![service("restarted"), power("ok")]);
+                if let Some((session, _)) = connection(&complete(&mut app)) {
+                    report(&mut app, session, device, ConnectState::Connected);
+                    finish_connecting(&mut app, session);
+                }
+            }
+            assert_line_on_page(&mut app, &restore_command(times[0]), "最も古いもの");
+            let whole = whole(&mut app);
+            let at = |needle: &str| {
+                let needle = joined(&[needle]);
+                assert_eq!(whole.matches(&needle).count(), 1, "{needle}: {whole}");
+                whole.find(&needle).unwrap()
+            };
+            // 途中の設定に戻すものは、別の見出しの下に、新しい順
+            let order = [
+                at(text(lang, TextId::RestoreWith)),
+                at(&restore_command(times[0])),
+                at(text(lang, TextId::RestoreLater)),
+                at(&restore_command(times[2])),
+                at(&restore_command(times[1])),
+            ];
+            assert!(order.is_sorted(), "{order:?}: {whole}");
+            // 最初に登録したのがこのアプリなら、利用者の元の設定とは呼ばない
+            let (shown, hidden) = if is_created_here {
+                (TextId::BackupOfWritten, TextId::BackupAt)
+            } else {
+                (TextId::BackupAt, TextId::BackupOfWritten)
+            };
+            at(text(lang, shown));
+            assert!(!contains_text(&whole, text(lang, hidden)));
         }
     }
 }
@@ -532,74 +543,38 @@ fn several_restore_commands_are_explained_before_they_are_shown() {
 fn help_for_a_device_that_did_not_return_fits_on_the_first_page() {
     let registry = registry(3, long_name);
     let devices = devices(&registry);
-    for (lang, has_power) in LANGS.into_iter().flat_map(|l| [(l, true), (l, false)]) {
-        let mut app = start(
-            lang,
-            ColorMode::Ansi16,
-            environment_with(Elevator::Pkexec, None),
-        );
-        to_devices(&mut app, &registry, Some(bluez_of(&devices, 3)));
-        confirm_all(&mut app, 3);
-        start_writing(&mut app, lang, TextId::WriteAndRestart);
-        let mut events: Vec<Value> = devices
-            .iter()
-            .zip(["kept", "none", "none"])
-            .map(|((id, _), services)| replaced(id, services, TIMES[0]))
-            .collect();
-        events.extend([
-            restore(TIMES[0]),
-            service("restarted"),
-            power(if has_power { "ok" } else { "timeout" }),
-            reconnect(&devices[0].0.1, "failed"),
-        ]);
-        send(&mut app, events);
-        let effects = complete(&mut app);
-        let mut ids = vec![TextId::WakeDeviceHelp];
-        if has_power {
-            let (session, _) = connection(&effects).expect("接続が始まらない");
-            report(&mut app, session, &devices[1].0, ConnectState::Connecting);
-            ids.push(TextId::FirstConnect);
-        } else {
-            ids.extend([TextId::FirstConnectPowerOff, TextId::PowerNotRestored]);
-        }
-        let label = format!("戻らないデバイスあり（電源: {has_power}）");
-        assert_on_page(&mut app, lang, ids, &label);
-        assert!(
-            lines(&mut app, 80, 24)
-                .iter()
-                .any(|line| line.contains(&restore_command(TIMES[0])))
-        );
-    }
-}
-
-// T-1746
-#[test]
-fn every_device_is_listed_in_full_below() {
+    let device = &devices[1].0;
     for lang in LANGS {
-        for scene in [Scene::Connecting, Scene::Pending, Scene::Done] {
-            let (mut app, devices) = result(lang, ColorMode::Ansi16, scene, 50, 1, long_name);
+        for has_power in [true, false] {
+            let mut app = app_with(lang, ColorMode::Ansi16, vec![Elevator::Pkexec]);
+            to_devices(&mut app, &registry, Some(bluez_of(&devices, 3)));
+            write_id(&mut app, lang, device, TextId::WriteAndRestart);
+            send(
+                &mut app,
+                vec![
+                    replaced(device, "none", TIME),
+                    restore(TIME),
+                    service("restarted"),
+                    power(if has_power { "ok" } else { "timeout" }),
+                    reconnect(&devices[0].0.1, "failed"),
+                ],
+            );
+            let effects = complete(&mut app);
+            let mut ids = vec![TextId::WakeDeviceHelp];
+            if has_power {
+                let (session, _) = connection(&effects).expect("接続が始まらない");
+                report(&mut app, session, device, ConnectState::Connecting);
+                ids.push(TextId::FirstConnect);
+            } else {
+                ids.extend([TextId::FirstConnectPowerOff, TextId::PowerNotRestored]);
+            }
+            let label = format!("戻らないデバイスあり（電源: {has_power}）");
+            assert_on_page(&mut app, lang, &ids, &label);
+            assert_line_on_page(&mut app, &restore_command(TIME), &label);
+            // どのデバイスかは、下にある
             let whole = whole(&mut app);
-            for ((_, address), name) in &devices {
-                assert!(whole.contains(address), "{scene:?}: {address} がない");
-                assert!(
-                    whole.contains(&joined(&[name])),
-                    "{scene:?}: {name} の全体がない"
-                );
-            }
-        }
-    }
-}
-
-// T-1747: 名前で見分けられないときは、アドレスを添える
-#[test]
-fn devices_with_the_same_name_are_told_apart_by_address() {
-    for lang in LANGS {
-        for scene in [Scene::Connecting, Scene::Pending, Scene::Done] {
-            let (mut app, devices) = result(lang, ColorMode::Ansi16, scene, 3, 0, same_name);
-            let page = first_page(&mut app);
-            for ((_, address), _) in devices {
-                assert!(page.contains(&address), "{scene:?}: {address} がない");
-            }
+            assert!(contains_text(&whole, text(lang, TextId::WakeDevice)));
+            assert!(shows_name(&whole, &devices[0].1) || whole.contains(&devices[0].0.1));
         }
     }
 }
@@ -632,32 +607,26 @@ fn device_states_are_short_enough_for_one_line() {
     }
 }
 
-// T-1749（T-1303、T-1403〜T-1405 に足した状態。鍵がないことは render が毎回確かめる）
+// T-1749（鍵がないことは render が毎回確かめる。枠は acceptance_screens.rs）
 #[test]
-fn new_result_states_are_drawn_in_every_combination() {
+fn result_scenes_are_drawn_in_every_combination() {
     for lang in LANGS {
-        for scene in all_scenes() {
-            for is_colored in [true, false] {
-                let color = if is_colored {
-                    ColorMode::Ansi16
-                } else {
-                    ColorMode::None
-                };
-                let (mut app, _) = result(lang, color, scene, 3, 1, long_name);
+        for scene in SCENES {
+            for color in [ColorMode::Ansi16, ColorMode::None] {
+                let (mut app, _) = result(lang, color, scene, true, long_name);
                 for (width, height) in SIZES {
                     let buffer = render(&mut app, width, height);
-                    let screen = joined(&buffer_lines(&buffer));
-                    assert!(screen.contains("[SANDBOX]"), "{scene:?}");
+                    let screen = joined(&footer(&mut app, width, height));
                     assert!(screen.contains("Enter") && screen.contains("Esc"));
                     for cell in &buffer.content {
-                        for color in [cell.fg, cell.bg] {
+                        for used in [cell.fg, cell.bg] {
                             assert!(
-                                if is_colored {
-                                    !matches!(color, Color::Rgb(..) | Color::Indexed(16..))
+                                if color == ColorMode::Ansi16 {
+                                    !matches!(used, Color::Rgb(..) | Color::Indexed(16..))
                                 } else {
-                                    color == Color::Reset
+                                    used == Color::Reset
                                 },
-                                "{scene:?}: 使えない色 {color:?}"
+                                "{scene:?}: 使えない色 {used:?}"
                             );
                         }
                     }
@@ -667,91 +636,177 @@ fn new_result_states_are_drawn_in_every_combination() {
     }
 }
 
-// ---- 確認画面 ----
+// ---- 確認 ----
 
-const HELPER_PATH: &str = "/home/example/bin/dualbooth-helper";
+/// 確認を開いたときの、裏の状態。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Behind {
+    Nothing,
+    /// 別の 1 台の接続を試している。
+    Connecting,
+    /// 加えて、もう 1 台が順番待ち。
+    ConnectingWithQueue,
+    /// 別の 1 台の後処理が続いている。
+    Finishing,
+}
 
-/// 先頭の `paired` 台が登録済みの状態で、全台を選んだ確認画面。`None` は状態が不明。
+/// 使用中の Bluetooth キーボード。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Keyboard {
+    None,
+    Other,
+    Target,
+}
+
+/// 1 台目の確認。`paired` の `None` は、登録があるかどうか分からない。
 fn confirmation(
     lang: Lang,
-    count: usize,
-    paired: Option<usize>,
+    paired: Option<bool>,
     naming: Naming,
-    env: Environment,
-    keyboard: Option<&str>,
+    helper_path: Option<&str>,
+    behind: Behind,
+    keyboard: Keyboard,
 ) -> (App, Vec<(Id, String)>) {
-    let registry = registry(count, naming);
+    let registry = registry(3, naming);
     let devices = devices(&registry);
-    let mut app = start(lang, ColorMode::Ansi16, env);
-    start_loading(&mut app);
-    app.update(Event::Loaded(Ok(loaded(&registry))));
-    app.update(Event::Bluez(paired.map(|n| bluez_of(&devices, n))));
-    let keyboards = keyboard.map(|name| BtKeyboard {
-        name: name.to_owned(),
-        address: Some(addr(&devices[0].0.1)),
+    let mut env = environment(vec![Elevator::Pkexec]);
+    env.untrusted_helper = helper_path.map(PathBuf::from);
+    let config = Config {
+        lang,
+        color: ColorMode::Ansi16,
+        sandbox: false,
+    };
+    let mut app = App::new(config, env);
+    let state = || paired.map(|is_paired| bluez_of(&devices, usize::from(is_paired)));
+    to_devices(&mut app, &registry, state());
+    let [_, (other, _), (waiting, _)] = &devices[..] else {
+        panic!("3 台のはず");
+    };
+    if behind == Behind::ConnectingWithQueue {
+        write_id(&mut app, lang, waiting, TextId::WriteOnly);
+        send(&mut app, vec![created(waiting), service("skipped")]);
+        complete(&mut app);
+    }
+    if behind != Behind::Nothing {
+        write_id(&mut app, lang, other, TextId::WriteAndRestart);
+        send(
+            &mut app,
+            vec![created(other), service("restarted"), power("ok")],
+        );
+    }
+    if matches!(behind, Behind::Connecting | Behind::ConnectingWithQueue) {
+        let (session, _) = connection(&complete(&mut app)).expect("接続が始まらない");
+        report(&mut app, session, other, ConnectState::Connecting);
+    }
+    to_main(&mut app);
+    to_confirm(&mut app, &devices[0].0.1);
+    app.update(Event::Bluez(state()));
+    let index = match keyboard {
+        Keyboard::None => None,
+        Keyboard::Other => Some(2),
+        Keyboard::Target => Some(0),
+    };
+    let keyboards = index.map(|index: usize| BtKeyboard {
+        name: devices[index].1.clone(),
+        address: Some(addr(&devices[index].0.1)),
     });
     app.update(Event::Keyboards(keyboards.into_iter().collect()));
-    confirm_all(&mut app, count);
     (app, devices)
 }
+
+/// AC-6 の項目（§6.4 の 1〜6）のうち、この組み合わせで出るもの。
+fn must_be_known(paired: Option<bool>, behind: Behind, keyboard: Keyboard) -> Vec<TextId> {
+    let mut ids = vec![
+        TextId::ChooseWorkingInWindows,
+        TextId::WillDisconnectAll,
+        TextId::NeedsAuth,
+        TextId::WillTrust,
+    ];
+    ids.extend(match paired {
+        Some(false) => vec![TextId::ConfirmCreate],
+        Some(true) => vec![TextId::ConfirmReplace, TextId::RepairedInLinux],
+        None => vec![TextId::ConfirmReplaceIfExists, TextId::RepairedInLinux],
+    });
+    ids.extend(match behind {
+        Behind::Nothing => vec![],
+        Behind::Connecting => vec![TextId::ConfirmAborts],
+        Behind::ConnectingWithQueue => vec![TextId::ConfirmAborts, TextId::ConfirmAbortsQueue],
+        Behind::Finishing => vec![TextId::ConfirmWaits],
+    });
+    ids.extend(match keyboard {
+        Keyboard::None => None,
+        Keyboard::Other => Some(TextId::KeyboardInUse),
+        Keyboard::Target => Some(TextId::KeyboardIsTarget),
+    });
+    ids
+}
+
+const PAIRED: [Option<bool>; 3] = [Some(false), Some(true), None];
 
 // T-1801
 #[test]
 fn the_premise_is_shown_according_to_what_will_be_replaced() {
     for lang in LANGS {
-        for (paired, warns_about_repairing) in [(Some(0), false), (Some(1), true), (None, true)] {
-            let env = environment_with(Elevator::Sandbox, None);
-            let (mut app, _) = confirmation(lang, 3, paired, short_name, env, None);
+        for paired in PAIRED {
+            let (mut app, _) = confirmation(
+                lang,
+                paired,
+                short_name,
+                None,
+                Behind::Nothing,
+                Keyboard::None,
+            );
             assert_shows(&mut app, lang, TextId::ChooseWorkingInWindows);
-            if warns_about_repairing {
-                assert_shows(&mut app, lang, TextId::RepairedInLinux);
-            } else {
+            if paired == Some(false) {
                 assert_hides(&mut app, lang, TextId::RepairedInLinux);
+            } else {
+                assert_shows(&mut app, lang, TextId::RepairedInLinux);
             }
         }
     }
 }
 
-// T-1802
+// T-1803、N-601: AC-6 の項目は、どの組み合わせでもスクロールせずに見える
 #[test]
-fn count_names_and_premise_are_always_on_the_first_page() {
-    // 前提を外れる長いパスと、2 台目のキーボードがあっても同じ
+fn everything_to_know_first_fits_on_the_first_page() {
+    // 7 の行がどれだけ長くても、先に知らないと困ることを押し出さない
     let long_path = format!(
-        "/home/example/{}/dualbooth-helper",
+        "/home/example/{}dualbooth-helper",
         "long-directory/".repeat(12)
     );
     for lang in LANGS {
         for naming in NAMINGS {
-            for count in COUNTS {
-                for paired in [Some(0), Some(count / 2), Some(count), None] {
-                    let env = environment_with(Elevator::Pkexec, Some(PathBuf::from(&long_path)));
-                    let (mut app, devices) =
-                        confirmation(lang, count, paired, naming, env, Some(&long_name(0)));
-                    app.update(Event::Keyboards(vec![
-                        BtKeyboard {
-                            name: long_name(0),
-                            address: Some(addr(&devices[0].0.1)),
-                        },
-                        BtKeyboard {
-                            name: long_name(1),
-                            address: None,
-                        },
-                    ]));
-                    let label = format!("{count} 台（登録済み {paired:?}）");
-                    let mut ids = vec![TextId::ChooseWorkingInWindows];
-                    if paired != Some(0) {
-                        ids.push(TextId::RepairedInLinux);
-                    }
-                    assert_on_page(&mut app, lang, ids, &label);
-                    let page = first_page(&mut app);
-                    assert!(page.contains(&count.to_string()), "{label}: 台数がない");
-                    // 置き換えと新規のそれぞれで、少なくとも 1 台の名前
-                    let split = paired.unwrap_or(0);
-                    for group in [&devices[..split], &devices[split..]] {
-                        assert!(
-                            group.is_empty() || group.iter().any(|(_, n)| shows_name(&page, n)),
-                            "{label}: 名前がない"
-                        );
+            for paired in PAIRED {
+                for behind in [
+                    Behind::Nothing,
+                    Behind::Connecting,
+                    Behind::ConnectingWithQueue,
+                    Behind::Finishing,
+                ] {
+                    for keyboard in [Keyboard::None, Keyboard::Other, Keyboard::Target] {
+                        for path in [None, Some(HELPER_PATH), Some(long_path.as_str())] {
+                            let (mut app, devices) =
+                                confirmation(lang, paired, naming, path, behind, keyboard);
+                            let label = format!("{paired:?} {behind:?} {keyboard:?} {path:?}");
+                            let ids = must_be_known(paired, behind, keyboard);
+                            assert_on_page(&mut app, lang, &ids, &label);
+                            let page = first_page(&mut app);
+                            assert!(shows_name(&page, &devices[0].1), "{label}: 名前");
+                            assert!(page.contains(&devices[0].0.1), "{label}: アドレス");
+                            assert_eq!(focused_button(&mut app), text(lang, TextId::Back));
+                            // 接続の中止を伴わなければ、root で実行するファイルの警告まで見える
+                            if path == Some(HELPER_PATH) && behind == Behind::Nothing {
+                                let note = [TextId::UntrustedHelperNote];
+                                assert_on_page(&mut app, lang, &note, &label);
+                                assert!(first_page(&mut app).contains(HELPER_PATH), "{label}");
+                            }
+                            if let Some(path) = path {
+                                let whole = whole(&mut app);
+                                assert!(whole.contains(path), "{label}: パスの全体がない");
+                                let note = text(lang, TextId::UntrustedHelperNote);
+                                assert!(contains_text(&whole, note), "{label}");
+                            }
+                        }
                     }
                 }
             }
@@ -759,56 +814,18 @@ fn count_names_and_premise_are_always_on_the_first_page() {
     }
 }
 
-// T-1803
+// N-602: 切った名前の全体は、下にある
 #[test]
-fn everything_to_know_first_fits_on_the_first_page() {
+fn a_long_name_is_shown_in_full_below() {
     for lang in LANGS {
-        for naming in NAMINGS {
-            for count in COUNTS {
-                for paired in [Some(count), None] {
-                    let env = environment_with(Elevator::Pkexec, Some(PathBuf::from(HELPER_PATH)));
-                    let keyboard = naming(0);
-                    let (mut app, _) =
-                        confirmation(lang, count, paired, naming, env, Some(&keyboard));
-                    let label = format!("{count} 台（登録済み {paired:?}）");
-                    let ids = vec![
-                        TextId::ChooseWorkingInWindows,
-                        TextId::RepairedInLinux,
-                        TextId::UntrustedHelper,
-                        TextId::UntrustedHelperNote,
-                        TextId::KeyboardInUse,
-                        TextId::KeyboardIsTarget,
-                        TextId::ReplaceLoses,
-                        TextId::KeepsServices,
-                    ];
-                    assert_on_page(&mut app, lang, ids, &label);
-                    let page = first_page(&mut app);
-                    assert!(page.contains(HELPER_PATH), "{label}: パスがない");
-                    assert!(shows_name(&page, &keyboard), "{label}: キーボードの名前");
-                }
-            }
-        }
-    }
-}
-
-// T-1804
-#[test]
-fn the_whole_selection_is_listed_in_full_below() {
-    for lang in LANGS {
-        let env = environment_with(Elevator::Sandbox, None);
-        let (mut app, devices) = confirmation(lang, 50, Some(25), long_name, env, None);
-        let whole = whole(&mut app);
-        for ((adapter, address), name) in &devices {
-            assert!(whole.contains(adapter) && whole.contains(address));
-            assert!(whole.contains(&joined(&[name])), "{name} の全体がない");
-        }
-        for id in [
-            TextId::WillTrust,
-            TextId::WillDisconnectAll,
-            TextId::WillCreate,
-            TextId::WillReplace,
-        ] {
-            assert!(contains_text(&whole, text(lang, id)));
-        }
+        let (mut app, devices) = confirmation(
+            lang,
+            Some(true),
+            long_name,
+            None,
+            Behind::Nothing,
+            Keyboard::None,
+        );
+        assert!(whole(&mut app).contains(&joined(&[&devices[0].1])));
     }
 }
