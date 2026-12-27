@@ -179,6 +179,8 @@ pub(crate) enum RestartNeed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NextStep {
     Restart,
+    /// 最初の接続は済んでいるので、再起動だけでよい。
+    RestartOnly,
     /// 対応サービスを引き継いだので、最初の接続は要らない。
     NoFirstConnect,
     Done,
@@ -337,12 +339,12 @@ impl Records {
         let Some(record) = self.get(id) else {
             return RestartNeed::NotNeeded;
         };
-        let is_connected = record.connect.is_done();
-        if !record.needs_restart && (self.service_down.is_none() || is_connected) {
+        // サービスが止まっていれば、接続が済んだデバイスも使えない。
+        if !record.needs_restart && self.service_down.is_none() {
             RestartNeed::NotNeeded
         } else if systemd || record.session.is_none() {
             RestartNeed::Needed
-        } else if is_connected {
+        } else if record.connect.is_done() {
             RestartNeed::NotNeeded
         } else {
             RestartNeed::Unknown
@@ -372,7 +374,12 @@ impl Records {
         let is_waiting = self.is_waiting(id, activity);
         Some(match (activity.attempt, activity.run) {
             _ if need == RestartNeed::Needed => {
-                return record.is_target().then_some(NextStep::Restart);
+                let step = if record.connect.is_done() {
+                    NextStep::RestartOnly
+                } else {
+                    NextStep::Restart
+                };
+                return record.is_target().then_some(step);
             }
             _ if !record.is_target() => NextStep::NoFirstConnect,
             (_, Some(_)) if record.connect.is_done() => return None,
@@ -525,14 +532,99 @@ mod tests {
         written.on_connected(id(2), Connected, false);
         assert_eq!(written.restart_need(id(2), false), NotNeeded);
 
-        // サービスが動いていなければ、つながったもの以外は要る。
+        // サービスが動いていなければ、つながったものにも要る。
         let mut records = restarted(&[2, 3]);
         assert_eq!(records.restart_need(id(3), true), NotNeeded);
         records.on_connected(id(3), Connected, true);
         records.service_down = Some(ServiceDown::Unknown);
         assert_eq!(records.restart_need(id(2), true), Needed);
-        assert_eq!(records.restart_need(id(3), true), NotNeeded);
+        assert_eq!(records.restart_need(id(3), true), Needed);
         assert!(records.is_unfinished(true));
+        // 再起動が成功すれば、接続の記録が残っているので、完了に戻る。
+        records.on_restarted(id(2), true);
+        assert_eq!(records.restart_need(id(3), true), NotNeeded);
+        assert_eq!(records.next_step(id(3), &IDLE), Some(NextStep::Done));
+        assert!(!records.queue(None).contains(&id(3)));
+    }
+
+    /// 起動の失敗が残っている間は、どのデバイスの結果にも、原因と次にすることが出る。
+    #[test]
+    fn a_stopped_service_concerns_every_device() {
+        use DeviceResult::{AlreadyExists, Created, Replaced};
+        let services = [
+            None,
+            Some(ServiceResult::Restarted),
+            Some(ServiceResult::Skipped),
+            Some(ServiceResult::StopFailed),
+            Some(ServiceResult::StartFailed),
+        ];
+        let successes = [
+            None,
+            Some((Created, None)),
+            Some((Replaced, Some(ServicesResult::Kept))),
+        ];
+        let results = [
+            None,
+            Some(Created),
+            Some(Replaced),
+            Some(AlreadyExists),
+            Some(DeviceResult::Failed),
+        ];
+        let connects = [ConnectState::Waiting, Failed, KeyRejected, Connected, Ready];
+        for down in [
+            ServiceDown::StartFailed {
+                retry_scheduled: false,
+            },
+            ServiceDown::StartFailed {
+                retry_scheduled: true,
+            },
+            ServiceDown::Unknown,
+        ] {
+            let expected = match down {
+                ServiceDown::StartFailed { retry_scheduled } => {
+                    let count = 1 + usize::from(retry_scheduled);
+                    &[TextId::ServiceStartFailed, TextId::StartRetryScheduled][..count]
+                }
+                ServiceDown::Unknown => &[TextId::ServiceUnknown],
+            };
+            for service in services {
+                for success in successes {
+                    for result in results {
+                        for connect in connects {
+                            for flags in 0..8 {
+                                let mut records = records(&[2], None);
+                                records.service_down = Some(down);
+                                let record = records.get_mut(id(2)).unwrap();
+                                record.service = service.map(|s| (s, false));
+                                record.success =
+                                    success.map(|(result, services)| Success { result, services });
+                                record.result = result;
+                                record.connect = connect;
+                                record.needs_restart = flags & 1 != 0;
+                                record.has_died = flags & 2 != 0;
+                                record.session = (flags & 4 != 0).then_some(1);
+                                let context = format!("{down:?} {:?}", records.get(id(2)));
+                                let need = records.restart_need(id(2), true);
+                                assert_eq!(need, RestartNeed::Needed, "{context}");
+                                let texts = records.service_texts(id(2), true);
+                                assert_eq!(texts, expected, "{context}");
+                                let row = records.row_state(id(2), &IDLE);
+                                assert_eq!(row, RowState::NeedsRestart, "{context}");
+                                let step = match success {
+                                    Some((Created, _)) if connect.is_done() => {
+                                        Some(NextStep::RestartOnly)
+                                    }
+                                    Some((Created, _)) => Some(NextStep::Restart),
+                                    _ => None,
+                                };
+                                let actual = records.next_step(id(2), &IDLE);
+                                assert_eq!(actual, step, "{context}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

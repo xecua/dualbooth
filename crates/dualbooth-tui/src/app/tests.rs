@@ -1034,6 +1034,89 @@ fn connecting_again_goes_before_the_line() {
 }
 
 #[test]
+fn connecting_again_after_stopping_does_not_continue_the_line() {
+    let mut app = at_devices(&[1, 2], &[]);
+    write_only(&mut app, 2);
+    write(
+        &mut app,
+        1,
+        Button::WriteAndRestart,
+        ServiceResult::Restarted,
+    );
+    assert_eq!(done(&mut app), [connect_to(1, 1)]);
+    push(&mut app, Button::StopConnecting);
+    assert_eq!(push(&mut app, Button::ConnectAgain), [connect_to(2, 1)]);
+    assert_eq!(row(&app, 2), RowState::Unconnected);
+    assert_eq!(finished(&mut app, 2), []);
+}
+
+#[test]
+fn connecting_another_device_interrupts_the_attempt() {
+    let mut app = at_devices(&[1, 2], &[]);
+    write_only(&mut app, 2);
+    let (button, restarted) = (Button::WriteAndRestart, ServiceResult::Restarted);
+    write(&mut app, 1, button, restarted);
+    assert_eq!(done(&mut app), [connect_to(1, 1)]);
+    report(&mut app, 1, 1, ConnectState::Connecting);
+    open(&mut app, 2);
+    assert_eq!(push(&mut app, Button::ConnectAgain), [connect_to(2, 2)]);
+    assert_eq!(record(&app, 1).connect, ConnectState::Waiting);
+    assert!(record(&app, 1).is_interrupted);
+    assert_eq!(app.next_step(id(1)), Some(NextStep::ConnectAgain));
+}
+
+/// 電源の時間切れは、次の再起動の結果が届くまでのもの。
+#[test]
+fn a_later_restart_forgets_the_lost_power() {
+    let mut app = at_devices(&[1, 2], &[]);
+    let (button, restarted) = (Button::WriteAndRestart, ServiceResult::Restarted);
+    write(&mut app, 1, button, restarted);
+    helper(&mut app, vec![power(PowerResult::Timeout)]);
+    assert_eq!(done(&mut app), []);
+    write(&mut app, 2, button, restarted);
+    assert!(!app.records.is_power_lost());
+    helper(&mut app, vec![power(PowerResult::Ok)]);
+    assert_eq!(done(&mut app), [connect_to(1, 2)]);
+    assert_eq!(finished(&mut app, 1), [connect_to(2, 1)]);
+}
+
+#[test]
+fn a_connection_is_not_trusted_while_the_service_is_down() {
+    let mut app = connecting();
+    report(&mut app, 1, 1, ConnectState::Failed);
+    finished(&mut app, 1);
+    let button = Button::WriteAndRestart;
+    write(&mut app, 2, button, ServiceResult::StartFailed);
+    done(&mut app);
+    // 止める前に頼んだ問い合わせの答えが、遅れて届いた。
+    let mut state = bluez(&[1]).unwrap();
+    state.devices[0].connected = true;
+    app.update(Event::Bluez(Some(state)));
+    assert_eq!(record(&app, 1).connect, ConnectState::Failed);
+}
+
+/// 新しい設定で書けたかもしれないので、前の設定での「接続済み」は当てはまらない。
+#[test]
+fn a_sudden_end_forgets_the_earlier_connection() {
+    let mut app = at_devices(&[1], &[]);
+    app.env.systemd = false;
+    write_only(&mut app, 1);
+    open(&mut app, 1);
+    push(&mut app, Button::ConnectAgain);
+    report(&mut app, 1, 1, ConnectState::Connected);
+    finished(&mut app, 1);
+    assert_eq!(app.restart_need(id(1)), RestartNeed::NotNeeded);
+    approve(&mut app, 1, Button::WriteOnly);
+    let name = StageName::Writing;
+    helper(&mut app, vec![READY, HelperEvent::Stage { name }]);
+    app.update(exited(Some(137), true, false));
+    assert_eq!(app.restart_need(id(1)), RestartNeed::Needed);
+    assert_eq!(app.next_step(id(1)), Some(NextStep::Restart));
+    assert_eq!(press(&mut app, &[Char('q')]), []);
+    assert_eq!(app.notice, Some(Notice::QuitPending));
+}
+
+#[test]
 fn progress_from_an_older_session_is_ignored() {
     let mut app = connecting();
     report(&mut app, 1, 1, ConnectState::Connecting);

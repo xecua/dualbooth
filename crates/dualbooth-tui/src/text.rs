@@ -246,6 +246,7 @@ texts! {
     NoFirstConnect: "前の登録の対応サービスを引き継いだので、アプリからの最初の接続は要りません。デバイスの電源を入れて使ってください。", "The supported services were kept, so the app does not need to make a first connection. Turn the device on to use it.";
     FirstConnectAfterRestart: "あと 1 つ操作が必要です。", "One more step is needed.";
     RestartToConnect: "［今すぐ再起動］を選ぶと、アプリが最初の接続まで行います。", "Choose [Restart now], and the app also makes the first connection.";
+    RestartAfterConnect: "最初の接続は済んでいます。次は bluetooth サービスを再起動してください。", "The first connection is already made. Restart the service next.";
     RestartManuallyToConnect: "手動で再起動した後、［もう一度接続する］を選んでください。", "Restart the service yourself, then choose [Connect again].";
     FirstConnectPowerOff: "Bluetooth の電源を入れてから、［もう一度接続する］を選んでください。", "Turn Bluetooth on, then choose [Connect again].";
     FirstConnectSoon: "使用中だったデバイスをつなぎ直しています。終わりしだい、このデバイスに接続します。", "Reconnecting the devices that were in use. This device is connected after that.";

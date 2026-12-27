@@ -318,12 +318,18 @@ fn first_state(app: &App, id: DeviceId, state: ConnectState) -> (TextId, Progres
 
 /// 接続の状態。最初の接続の対象でも、始まるまでは、補助コマンドの再接続の経過を示す。
 fn connection_state(app: &App, id: DeviceId) -> Option<(TextId, Progress)> {
-    let returned = || reconnect_of(app, id.1).map(reconnect_state);
+    // サービスが止まっているか、再起動していない間は、つながっているように見せない。
+    let is_restart_needed = app.restart_need(id) == RestartNeed::Needed;
+    let is_stale = is_restart_needed || app.records.service_down.is_some();
+    let returned = || {
+        let result = reconnect_of(app, id.1)?;
+        (result != ReconnectResult::Connected || !is_stale).then(|| reconnect_state(result))
+    };
     let Some(record) = app.records.get(id).filter(|r| r.is_target()) else {
         return returned();
     };
     // 再起動するまでは、始まらない。
-    if app.restart_need(id) == RestartNeed::Needed {
+    if is_restart_needed {
         return None;
     }
     let state = first_state(app, id, record.connect);
@@ -403,6 +409,7 @@ fn next_step(app: &App, id: DeviceId, step: NextStep, w: &mut Writer) {
             let parts = [TextId::FirstConnectAfterRestart, how].map(|id| w.text(id));
             w.warning(&format::sentences(lang, &parts));
         }
+        NextStep::RestartOnly => w.warning(w.text(TextId::RestartAfterConnect)),
         NextStep::NoFirstConnect => w.paragraph(TextId::NoFirstConnect),
         NextStep::Done => w.styled(0, w.text(TextId::FirstConnectDone), w.theme.success()),
         NextStep::TurnDeviceOn => {

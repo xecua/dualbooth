@@ -862,6 +862,92 @@ fn what_to_do_now_fits_the_first_screen() {
     }
 }
 
+/// 接続済みのデバイスの書き直しで、書き込みと起動の両方に失敗した。
+#[test]
+fn a_failed_start_after_a_connection_fits_the_first_screen() {
+    use TextId::*;
+    let long = "とても長い名前 and long ".repeat(6);
+    for lang in LANGS {
+        for name in ["Mouse", &long] {
+            let mut app = listed(lang, SMALL, &[name], DeviceKind::Classic);
+            let date = "20261227T093000Z";
+            write(&mut app, 0, replaced(0, date), ServiceResult::Restarted);
+            done(&mut app);
+            tried(&mut app, 1, 0, ConnectState::Connected);
+            let failed = result_of(0, DeviceResult::Failed);
+            write(&mut app, 0, failed, ServiceResult::StartFailed);
+            done(&mut app);
+            let body = check(&app);
+            let shown = first_screen(&app);
+            for id in [
+                ResultFailed,
+                ServiceStartFailed,
+                StartRetryScheduled,
+                RestartAfterConnect,
+                RestartManually,
+                RestoreWith,
+                BackupAt,
+            ] {
+                let expected = squeeze(text(lang, id));
+                assert!(shown.contains(&expected), "{id:?} {body:#?}");
+            }
+            let directory = format!("{BACKUPS}/{date}");
+            assert!(body[..FIRST].contains(&directory), "{body:#?}");
+            let all = squeeze(&body.concat());
+            for id in [Reconnected, FirstConnectDone, RestartToConnect] {
+                assert!(!all.contains(&squeeze(text(lang, id))), "{id:?} {body:#?}");
+            }
+            let expected = [Button::Back, Button::RestartNow, Button::Retry];
+            assert_eq!(app.buttons(), expected);
+        }
+    }
+}
+
+/// 最初の接続の対象でなくても、止まっている間は「接続しました」と示さない。
+#[test]
+fn an_earlier_connection_is_not_shown_while_the_service_is_down() {
+    use TextId::*;
+    for lang in LANGS {
+        let mut app = listed(lang, SMALL, &["A", "B", "C"], DeviceKind::Classic);
+        let kept = HelperEvent::Device {
+            adapter: id(0).0,
+            address: id(0).1,
+            result: DeviceResult::Replaced,
+            backup: None,
+            services: Some(ServicesResult::Kept),
+        };
+        write(&mut app, 0, kept, ServiceResult::Restarted);
+        // 0 番自身と、記録のない 2 番と、一覧にないデバイス。
+        let other = BdAddr::new([0x0a, 0x1b, 0x2c, 0, 9, 9]);
+        for address in [id(0).1, id(2).1, other] {
+            let result = ReconnectResult::Connected;
+            send(&mut app, vec![HelperEvent::Reconnect { address, result }]);
+        }
+        done(&mut app);
+        let label = crate::format::label_value(lang, ConnectionLabel, text(lang, Reconnected));
+        let is_shown = |app: &mut App, last: u8| {
+            while app.layer().is_some() {
+                press(app, &[Esc]);
+            }
+            press(app, &[Home]);
+            press(app, &vec![Down; usize::from(last)]);
+            let detail = shown(&buffer(app), areas(app).unwrap().detail);
+            detail.contains(&squeeze(&label))
+        };
+        assert!(is_shown(&mut app, 0) && is_shown(&mut app, 2));
+        let created = result_of(1, DeviceResult::Created);
+        write(&mut app, 1, created, ServiceResult::StartFailed);
+        done(&mut app);
+        assert!(!is_shown(&mut app, 0) && !is_shown(&mut app, 2));
+        open(&mut app, 0);
+        let body = check(&app);
+        assert!(!body.contains(&label), "{body:#?}");
+        // その回の結果なので、使用中だったデバイスの一覧は残す。
+        assert!(body.iter().any(|l| l == text(lang, HeadingReconnected)));
+        assert!(body.iter().any(|l| l.contains(&other.to_string())));
+    }
+}
+
 #[test]
 fn starting_something_that_stops_another_attempt_is_told() {
     use TextId::*;
