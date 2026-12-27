@@ -1,11 +1,11 @@
-//! 接続情報の入手方法を決める画面: 方法、取得手順、場所、読み込み中、鮮度の警告。
+//! 接続情報の入手方法を決めるモーダル: 方法、取得手順、場所、読み込み中、鮮度の警告。
 
-use dualbooth_core::StaleReason;
+use dualbooth_core::{Source, StaleReason};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::page::{Page, Scroll, Writer};
-use crate::app::{App, Method};
+use crate::app::{App, Data, Method};
 use crate::format::{self, split, width};
 use crate::text::{GuideItem, SHUTDOWN, TextId, guide as guide_items};
 
@@ -27,11 +27,18 @@ pub(super) fn source(app: &App, mut w: Writer) -> Page {
     }
     w.blank();
     w.paragraph(TextId::SourceGuideHint);
+    // 背後のペインでは切れることがあるので、全体を示す。
+    if let Some(data) = &app.data {
+        w.blank();
+        let path = data.source.path().to_string_lossy();
+        w.command(&format::label_value(w.lang, TextId::LoadingFrom, &path));
+    }
     let mut page = Page::new(app, TextId::TitleSource, w.finish());
     page.scroll = Scroll::Follow(focus);
     page.keys = vec![
         ("↑↓", TextId::KeyMove),
         ("Enter", TextId::KeyEnter),
+        ("Esc", TextId::KeyBack),
         ("?", TextId::KeyGuide),
         ("q", TextId::KeyQuit),
     ];
@@ -65,9 +72,8 @@ pub(super) fn guide(app: &App, mut w: Writer) -> Page {
         }
     }
     let mut page = Page::new(app, TextId::TitleGuide, w.finish());
-    page.scroll = Scroll::Offset(app.guide.unwrap_or(0));
     page.keys = vec![
-        ("↑↓", TextId::KeyScroll),
+        ("↑↓ PgUp/PgDn", TextId::KeyScroll),
         ("Esc", TextId::KeyBack),
         ("q", TextId::KeyQuit),
     ];
@@ -77,15 +83,6 @@ pub(super) fn guide(app: &App, mut w: Writer) -> Page {
 pub(super) fn location(app: &App, mut w: Writer) -> Page {
     let state = app.location();
     let drives = app.drives();
-    if let Some(source) = &state.pending {
-        let count = format::device_count(w.lang, app.selected().len());
-        w.warning(&format::fill(w.lang, TextId::SwitchSource, &[&count]));
-        w.blank();
-        w.paragraph(TextId::LoadingFrom);
-        w.command(&source.path().to_string_lossy());
-        return Page::with_buttons(app, TextId::TitleLocation, w);
-    }
-
     w.paragraph(match app.method() {
         Method::Drive if drives.is_empty() && app.is_finding_drives => {
             TextId::LocationDriveSearching
@@ -150,18 +147,18 @@ pub(super) fn location(app: &App, mut w: Writer) -> Page {
     page
 }
 
-pub(super) fn loading(app: &App, mut w: Writer) -> Page {
+pub(super) fn loading(app: &App, source: &Source, mut w: Writer) -> Page {
     let dots = ".".repeat(app.ticks / 3 % 4);
     w.styled(
         0,
         &format!("{}{dots}", w.text(TextId::TitleLoading)),
         w.theme.heading(),
     );
-    if let Some(source) = &app.loading {
-        w.blank();
-        w.paragraph(TextId::LoadingFrom);
-        w.command(&source.path().to_string_lossy());
-    }
+    w.blank();
+    w.paragraph(TextId::LoadingFrom);
+    w.command(&source.path().to_string_lossy());
+    w.blank();
+    w.paragraph(TextId::LoadingCloseStops);
     let mut page = Page::new(app, TextId::TitleLoading, w.finish());
     page.keys = vec![
         ("Esc", TextId::KeyBack),
@@ -171,10 +168,10 @@ pub(super) fn loading(app: &App, mut w: Writer) -> Page {
     page
 }
 
-pub(super) fn stale(app: &App, mut w: Writer) -> Page {
+pub(super) fn stale(app: &App, data: &Data, mut w: Writer) -> Page {
     w.paragraph(TextId::StaleLead);
     w.blank();
-    for reason in app.data.iter().flat_map(|d| &d.stale) {
+    for reason in &data.stale {
         w.warning(w.text(match reason {
             StaleReason::LogsMissing => TextId::StaleLogsMissing,
             StaleReason::LogsIncomplete => TextId::StaleLogsIncomplete,

@@ -1,11 +1,10 @@
-//! 失敗の原因と、次にできることを示す画面。
+//! 失敗の原因と、次にできることを示すモーダル。
 
 use dualbooth_core::LoadError;
 use dualbooth_core::protocol::PrepareCode;
 use ratatui::style::Style;
 
 use super::page::{Page, Writer};
-use super::result;
 use crate::app::{App, ErrorState, Failure};
 use crate::format;
 use crate::text::TextId;
@@ -33,7 +32,6 @@ fn messages(failure: &Failure) -> (TextId, TextId) {
         Failure::NoElevator => (ErrNoElevator, HintNoElevator),
         Failure::HelperMissing => (ErrHelperMissing, HintHelper),
         Failure::HelperVersion => (ErrHelperVersion, HintHelper),
-        Failure::HelperDied => (ErrHelperDied, HintDied),
         Failure::Busy => (ErrBusy, HintBusy),
         Failure::Rejected => (ErrRejected, HintRejected),
         Failure::UnsafePath => (ErrUnsafePath, HintUnsafePath),
@@ -43,10 +41,7 @@ fn messages(failure: &Failure) -> (TextId, TextId) {
     }
 }
 
-pub(super) fn page(app: &App, mut w: Writer) -> Page {
-    let Some(error) = &app.error else {
-        return Page::with_buttons(app, TextId::TitleError, w);
-    };
+pub(super) fn page(app: &App, error: &ErrorState, mut w: Writer) -> Page {
     let (cause, hint) = messages(&error.failure);
     w.hanging("! ", w.text(cause), w.theme.error());
     let path = match &error.failure {
@@ -74,28 +69,5 @@ pub(super) fn page(app: &App, mut w: Writer) -> Page {
         let line = format::label_value(w.lang, TextId::ElevatorInUse, name);
         w.styled(0, &line, Style::new());
     }
-    if error.failure == Failure::HelperDied {
-        if app.env.systemd {
-            w.blank();
-            w.paragraph(TextId::CheckService);
-            w.command("systemctl status bluetooth");
-        }
-        result::manual_restart(app, &mut w);
-        partial_results(app, error, &mut w);
-        result::undo(app, &mut w);
-    }
     Page::with_buttons(app, TextId::TitleError, w)
-}
-
-/// 途中で終わるまでに届いた結果。
-fn partial_results(app: &App, error: &ErrorState, w: &mut Writer) {
-    if error.received.is_empty() {
-        return;
-    }
-    w.heading(w.text(TextId::PartialResults));
-    for id in &error.received {
-        if let Some(written) = app.outcome.devices.get(id) {
-            result::device(&app.outcome, *id, written, w);
-        }
-    }
 }

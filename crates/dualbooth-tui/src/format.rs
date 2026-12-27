@@ -1,9 +1,10 @@
 //! 値とラベルを組み合わせた文字列と、表示幅の計算。
 
 use dualbooth_core::elevate::Elevator;
-use dualbooth_core::{BdAddr, Device, DeviceKind, LinuxStatus, Reason, Side, Unwritable};
+use dualbooth_core::{BdAddr, Device, DeviceKind, LinuxStatus, Reason, Side, Source, Unwritable};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::app::{DeviceId, RowState};
 use crate::text::{Lang, TextId, text};
 
 /// `{}` に値を順に入れる。
@@ -29,48 +30,47 @@ pub fn device_count(lang: Lang, count: usize) -> String {
     }
 }
 
-pub fn heading_count(lang: Lang, heading: TextId, count: usize) -> String {
+/// `デバイス（3 台）`
+pub fn devices_heading(lang: Lang, count: usize) -> String {
+    let (heading, count) = (text(lang, TextId::PaneDevices), device_count(lang, count));
     match lang {
-        Lang::Ja => format!("{}（{}）", text(lang, heading), device_count(lang, count)),
-        Lang::En => format!("{} ({})", text(lang, heading), device_count(lang, count)),
+        Lang::Ja => format!("{heading}（{count}）"),
+        Lang::En => format!("{heading} ({count})"),
     }
 }
 
-/// `選択中: 1 台（全 3 台）`
-pub fn selection(lang: Lang, selected: usize, total: usize) -> String {
-    let (selected, total) = match lang {
-        Lang::Ja => (device_count(lang, selected), device_count(lang, total)),
-        Lang::En => (selected.to_string(), device_count(lang, total)),
+/// `4 / 7`。一覧の中の位置。`index` は 0 から数える。
+pub fn position(index: usize, count: usize) -> String {
+    format!("{} / {count}", index + 1)
+}
+
+/// `C ドライブ: /mnt/c`
+pub fn source_label(lang: Lang, source: &Source) -> String {
+    let label = match source {
+        Source::WindowsDrive(_) => TextId::SourceDrive,
+        Source::SystemHive(_) => TextId::SourceHive,
+        Source::RegFile(_) => TextId::SourceReg,
     };
-    let count = fill(lang, TextId::SelectionOf, &[&selected, &total]);
-    label_value(lang, TextId::Selected, &count)
+    label_value(lang, label, &source.path().to_string_lossy())
 }
 
-/// `書き込むデバイス（3 台）: 新規 1 台、置き換え 2 台`。0 台のものは出さない。
-pub fn plan_summary(lang: Lang, statuses: &[LinuxStatus]) -> String {
-    let count = |status| statuses.iter().filter(|&&s| s == status).count();
-    let parts: Vec<String> = [
-        (LinuxStatus::NotPaired, TextId::CountCreate),
-        (LinuxStatus::Paired, TextId::CountReplace),
-        (LinuxStatus::Unknown, TextId::CountReplaceIfExists),
-    ]
-    .into_iter()
-    .map(|(status, label)| (count(status), label))
-    .filter(|&(count, _)| count > 0)
-    .map(|(count, label)| match lang {
-        Lang::Ja => format!("{} {}", text(lang, label), device_count(lang, count)),
-        Lang::En => format!("{count} {}", text(lang, label)),
-    })
-    .collect();
-    let heading = heading_count(lang, TextId::HeadingDevices, statuses.len());
-    format!("{heading}: {}", join(lang, &parts))
-}
-
-fn join(lang: Lang, parts: &[String]) -> String {
-    parts.join(match lang {
-        Lang::Ja => "、",
-        Lang::En => ", ",
-    })
+/// 一覧の「状態」。種別の列がなければ、`is_experimental` で、未処理の BLE を区別する。
+pub(crate) fn row_state(lang: Lang, state: RowState, is_experimental: bool) -> &'static str {
+    let id = match state {
+        RowState::Writing => TextId::RowWriting,
+        RowState::Connecting => TextId::RowConnecting,
+        RowState::Waiting => TextId::RowWaiting,
+        RowState::Finishing => TextId::RowFinishing,
+        RowState::NeedsRestart => TextId::RowNeedsRestart,
+        RowState::ResultUnknown => TextId::RowUnknown,
+        RowState::NotWritten => TextId::RowNotWritten,
+        RowState::Unconnected => TextId::RowUnconnected,
+        RowState::Done => TextId::RowDone,
+        RowState::Unwritable => TextId::RowUnwritable,
+        RowState::Untouched if is_experimental => TextId::RowExperimental,
+        RowState::Untouched => return "",
+    };
+    text(lang, id)
 }
 
 pub fn kind(lang: Lang, kind: DeviceKind) -> &'static str {
@@ -95,7 +95,7 @@ pub fn status(lang: Lang, status: LinuxStatus) -> &'static str {
     )
 }
 
-/// デバイスの名前。どの名前を使うかは `App::name` などで決める。
+/// デバイスの名前。どの名前を使うかは `App::name` で決める。
 pub fn device_name(lang: Lang, name: Option<&str>) -> String {
     match name {
         Some(name) => display_name(name),
@@ -103,50 +103,62 @@ pub fn device_name(lang: Lang, name: Option<&str>) -> String {
     }
 }
 
-/// `Example Mouse  0A:1B:2C:00:00:02`。同じ名前のデバイスを区別できるようにする。
-pub fn named_device(lang: Lang, name: Option<&str>, address: BdAddr) -> String {
-    format!("{}  {address}", device_name(lang, name))
-}
-
-/// 1 行に収めるための、名前の表示幅の上限。全体は、画面の下の一覧に出す。
+/// 文の中と見出しで使う、名前の表示幅の上限。全体は、詳細や補足に出す。
 pub const NAME_LIMIT: usize = 40;
 
-/// 1 行に収める行で使う名前。長ければ `..` で終わるように切る。
+/// 見出しで使う名前。長ければ `..` で終わるように切る。
 pub fn short_name(lang: Lang, name: Option<&str>) -> String {
     truncate(&device_name(lang, name), NAME_LIMIT)
 }
 
-/// `置き換え: A、B、ほか 3 台`。`columns` 桁に収まる分だけを並べる。
+/// `Example Mouse`。名前がなければアドレス。`columns` 桁に収める。
 ///
-/// 1 台目は必ず出す。`label` がなければ、名前だけを並べる。
-pub fn names_line(lang: Lang, label: Option<TextId>, names: &[String], columns: usize) -> String {
-    let build = |count: usize| {
-        let mut parts = names[..count].to_vec();
-        if count < names.len() {
-            let others = (names.len() - count).to_string();
-            parts.push(fill(lang, TextId::OtherDevices, &[&others]));
-        }
-        let list = join(lang, &parts);
-        label.map_or_else(|| list.clone(), |label| label_value(lang, label, &list))
+/// `others` に同じ名前があれば、見分けられるものを添える。アドレスの末尾 `(00:05)`、
+/// アダプターだけが違えばその末尾 `(@00:01)`。末尾も同じなら、名前の代わりにアドレスを出す。
+pub fn device_label(
+    name: Option<&str>,
+    id: DeviceId,
+    others: &[(Option<&str>, DeviceId)],
+    columns: usize,
+) -> String {
+    let tail = |address: BdAddr| {
+        let [.., a, b] = address.octets();
+        format!("{a:02X}:{b:02X}")
     };
-    (1..=names.len())
-        .rev()
-        .map(build)
-        .find(|line| width(line) <= columns)
-        .unwrap_or_else(|| build(names.len().min(1)))
+    let base =
+        |name: Option<&str>, id: DeviceId| name.map_or_else(|| id.1.to_string(), display_name);
+    // 切った後に同じになる名前も、同じ名前とみなす。
+    let shown = |name, id| truncate(&base(name, id), columns);
+    let own = shown(name, id);
+    let same = others.iter().filter(|&&(n, other)| shown(n, other) == own);
+    let same: Vec<DeviceId> = same.map(|&(_, other)| other).collect();
+
+    let mut base = base(name, id);
+    let mut marks = String::new();
+    let mut different = same.iter().filter(|other| other.1 != id.1).peekable();
+    if different.peek().is_some() {
+        if different.any(|other| tail(other.1) == tail(id.1)) {
+            base = id.1.to_string();
+        } else {
+            marks += &tail(id.1);
+        }
+    }
+    if same.iter().any(|other| other.1 == id.1) {
+        marks += "@";
+        marks += &tail(id.0);
+    }
+    if marks.is_empty() {
+        return truncate(&base, columns);
+    }
+    let marks = format!(" ({marks})");
+    truncate(&base, columns.saturating_sub(width(&marks))) + &marks
 }
 
-/// `- Example Mouse: 接続しました`。1 行に収まるよう、名前を切る。
-///
-/// 名前だけで区別できなければ、アドレスを添える。
-pub fn state_row(lang: Lang, name: Option<&str>, address: Option<BdAddr>, state: TextId) -> String {
-    const NAME_WITH_ADDRESS: usize = 21;
-    let name = device_name(lang, name);
-    let name = match address {
-        Some(address) => format!("{}  {address}", truncate(&name, NAME_WITH_ADDRESS)),
-        None => truncate(&name, NAME_LIMIT),
-    };
-    format!("- {name}: {}", text(lang, state))
+/// `- Example Mouse  0A:1B:2C:00:00:02: 接続しました`。1 行に収まるよう、名前を切る。
+pub fn state_row(lang: Lang, name: Option<&str>, address: BdAddr, state: TextId) -> String {
+    const NAME: usize = 21;
+    let name = truncate(&device_name(lang, name), NAME);
+    format!("- {name}  {address}: {}", text(lang, state))
 }
 
 /// `「A」「B」を使用中です。`。名前の分からないものは省く。
@@ -179,9 +191,13 @@ pub fn sentences<S: AsRef<str>>(lang: Lang, parts: &[S]) -> String {
     })
 }
 
-/// `対象: Example Mouse、Example Keyboard`
-pub fn targets(lang: Lang, names: &[String]) -> String {
-    label_value(lang, TextId::UndoTargets, &join(lang, names))
+/// 続けて読めるよう、文の終わりの記号を付ける。
+pub fn sentence(lang: Lang, id: TextId) -> String {
+    let (text, end) = match lang {
+        Lang::Ja => (text(lang, id), "。"),
+        Lang::En => (text(lang, id), "."),
+    };
+    text.strip_suffix(end).unwrap_or(text).to_owned() + end
 }
 
 /// 端末によって幅が変わる絵文字の合成をほどき、列がずれないようにする。
@@ -264,7 +280,7 @@ pub fn cell(s: &str, columns: usize) -> String {
 }
 
 /// 長ければ `..` で終わるように切る。
-fn truncate(s: &str, columns: usize) -> String {
+pub fn truncate(s: &str, columns: usize) -> String {
     const MARK: &str = "..";
     if width(s) <= columns {
         return s.to_owned();
@@ -373,21 +389,19 @@ mod tests {
 
     #[test]
     fn values_are_combined_in_one_place() {
-        assert_eq!(selection(Lang::Ja, 1, 3), "選択中: 1 台（全 3 台）");
-        assert_eq!(selection(Lang::En, 1, 3), "Selected: 1 of 3 devices");
         assert_eq!(device_count(Lang::En, 1), "1 device");
-        let plan = [
-            LinuxStatus::NotPaired,
-            LinuxStatus::Paired,
-            LinuxStatus::Paired,
-        ];
+        assert_eq!(devices_heading(Lang::Ja, 6), "デバイス（6 台）");
+        assert_eq!(devices_heading(Lang::En, 1), "Devices (1 device)");
+        assert_eq!(position(3, 7), "4 / 7");
+        let source = Source::WindowsDrive("/mnt/c".into());
+        assert_eq!(source_label(Lang::Ja, &source), "C ドライブ: /mnt/c");
         assert_eq!(
-            plan_summary(Lang::Ja, &plan),
-            "書き込むデバイス（3 台）: 新規 1 台、置き換え 2 台"
+            sentence(Lang::Ja, TextId::ResultReplaced),
+            "置き換えました。"
         );
         assert_eq!(
-            plan_summary(Lang::En, &plan),
-            "Devices to write (3 devices): 1 new, 2 replacing"
+            sentence(Lang::En, TextId::NeedsAuth),
+            text(Lang::En, TextId::NeedsAuth)
         );
         assert_eq!(
             root_command(Some(Elevator::Sudo), "systemctl restart bluetooth"),
@@ -396,6 +410,46 @@ mod tests {
         assert_eq!(root_command(Some(Elevator::Sandbox), "x"), "x");
         assert_eq!(shell_path("/a/b-1.sh"), "/a/b-1.sh");
         assert_eq!(shell_path("/a b/it's"), r"'/a b/it'\''s'");
+    }
+
+    #[test]
+    fn devices_with_the_same_name_are_told_apart() {
+        let id = |adapter: u8, a: u8, b: u8, c: u8| -> DeviceId {
+            let address = BdAddr::new([0x0a, 0x1b, 0x2c, a, b, c]);
+            (BdAddr::new([0x0a, 0x1b, 0x2c, 0, 0, adapter]), address)
+        };
+        let own = id(1, 0, 0, 5);
+        let label = |name, others: &[(Option<&str>, DeviceId)], columns| {
+            let label = device_label(name, own, others, columns);
+            assert!(width(&label) <= columns, "{label}");
+            label
+        };
+        let mouse = Some("Mouse");
+        assert_eq!(label(mouse, &[(Some("Pen"), id(1, 0, 0, 6))], 20), "Mouse");
+        let other = (mouse, id(1, 0, 0, 6));
+        assert_eq!(label(mouse, &[other], 20), "Mouse (00:05)");
+        assert_eq!(label(mouse, &[other], 12), "Mo.. (00:05)");
+        assert_eq!(
+            label(mouse, &[(mouse, id(1, 9, 0, 5))], 20),
+            "0A:1B:2C:00:00:05",
+            "末尾も同じ"
+        );
+        let elsewhere = (mouse, id(2, 0, 0, 5));
+        assert_eq!(label(mouse, &[elsewhere], 20), "Mouse (@00:01)");
+        assert_eq!(label(mouse, &[elsewhere, other], 20), "Mouse (00:05@00:01)");
+        // 名前がなければアドレス。
+        assert_eq!(
+            label(None, &[(None, id(1, 0, 0, 6))], 17),
+            "0A:1B:2C:00:00:05"
+        );
+        assert_eq!(
+            label(None, &[(None, id(2, 0, 0, 5))], 26),
+            "0A:1B:2C:00:00:05 (@00:01)"
+        );
+        // 切ると同じになる名前。
+        let [a, b] = ["とても長い名前 1", "とても長い名前 2"].map(Some);
+        assert_eq!(label(a, &[(b, id(1, 0, 0, 6))], 14), "とて.. (00:05)");
+        assert_eq!(label(a, &[(b, id(1, 0, 0, 6))], 20), "とても長い名前 1");
     }
 
     #[test]
