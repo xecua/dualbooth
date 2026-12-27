@@ -1614,6 +1614,211 @@ fn a_late_exit_of_the_previous_helper_does_not_end_the_next_one() {
     connects(&complete(&mut app), KEYBOARD);
 }
 
+// ---- 起動の失敗が残っている間（K-23、K-24） ----
+
+fn start_failed(is_scheduled: bool) -> Value {
+    json!({"event": "service", "result": "start_failed", "retry_scheduled": is_scheduled})
+}
+
+/// サービスが止まっていることと、次にすることが、結果に出ていること。
+#[track_caller]
+fn assert_start_failure_is_told(app: &mut App, lang: Lang, is_scheduled: bool) {
+    assert_shows(app, lang, TextId::ServiceStartFailed);
+    assert_eq!(
+        times(app, lang, TextId::StartRetryScheduled),
+        usize::from(is_scheduled)
+    );
+    let shown = whole(app);
+    assert!(contains_text(&shown, text(lang, TextId::RestartManually)));
+    assert!(shown.contains(SYSTEMD_RESTART), "{shown}");
+    assert!(has_button(app, lang, TextId::RestartNow));
+    // 止まっているのに、つながっているとも、済んだとも言わない
+    assert_nowhere(
+        app,
+        lang,
+        &[|| TextId::Reconnected, || TextId::FirstConnectDone],
+    );
+}
+
+/// 接続済みのデバイスには、再起動の後に接続するとは言わないこと。
+#[track_caller]
+fn assert_only_a_restart_is_left(app: &mut App, lang: Lang) {
+    assert_eq!(times(app, lang, TextId::RestartAfterConnect), 1);
+    assert_nowhere(
+        app,
+        lang,
+        &[
+            || TextId::RestartToConnect,
+            || TextId::FirstConnectAfterRestart,
+        ],
+    );
+}
+
+/// 起動の失敗の案内が、どこにも残っていないこと。
+#[track_caller]
+fn assert_start_failure_is_over(app: &mut App, lang: Lang) {
+    assert_nowhere(
+        app,
+        lang,
+        &[
+            || TextId::ServiceStartFailed,
+            || TextId::StartRetryScheduled,
+            || TextId::RestartManually,
+            || TextId::RestartAfterConnect,
+        ],
+    );
+    assert!(!whole(app).contains(SYSTEMD_RESTART));
+    assert!(!has_button(app, lang, TextId::RestartNow));
+}
+
+/// `state` で済んだ KEYBOARD を書き直し、書き込みとサービスの起動の両方に失敗した結果。
+fn rewrite_and_start_failed(lang: Lang, state: ConnectState, is_scheduled: bool) -> App {
+    let mut app = ended(lang, KEYBOARD, state);
+    write(&mut app, lang, KEYBOARD, TextId::WriteAndRestart);
+    let events = vec![failed(&id(KEYBOARD)), start_failed(is_scheduled)];
+    send(&mut app, events);
+    assert!(connection(&complete(&mut app)).is_none());
+    app
+}
+
+/// ［今すぐ再起動］が成功すると、書けなかったことを残して、接続済みの表示に戻ること。
+#[track_caller]
+fn assert_restart_brings_back_the_connected_device(app: &mut App, lang: Lang) {
+    let effects = restart_now(app, lang);
+    assert!(connection(&effects).is_none(), "済んだものを接続し直した");
+    assert_start_failure_is_over(app, lang);
+    assert_shows(app, lang, TextId::ResultFailed);
+    assert_shows(app, lang, TextId::FirstConnectDone);
+    assert_rows(app, lang, &[(KEYBOARD, Row::NotWritten)]);
+    assert!(quits(&press(app, KeyCode::Char('q'))));
+}
+
+// N-1105、K-23
+#[test]
+fn a_failed_start_is_told_even_if_the_device_was_connected() {
+    for lang in LANGS {
+        for state in [ConnectState::Connected, ConnectState::Ready] {
+            for is_scheduled in [true, false] {
+                let mut app = rewrite_and_start_failed(lang, state, is_scheduled);
+                assert_shows(&mut app, lang, TextId::ResultFailed);
+                assert_start_failure_is_told(&mut app, lang, is_scheduled);
+                assert_only_a_restart_is_left(&mut app, lang);
+                assert!(has_button(&mut app, lang, TextId::Retry));
+                assert_rows(&mut app, lang, &[(KEYBOARD, Row::NeedsRestart)]);
+                to_result(&mut app, KEYBOARD);
+                assert_quits_only_on_the_second_press(&mut app, lang, "起動の失敗");
+
+                let mut app = rewrite_and_start_failed(lang, state, is_scheduled);
+                assert_restart_brings_back_the_connected_device(&mut app, lang);
+            }
+        }
+    }
+}
+
+// N-1106、K-23: 続けて「書き込みだけ」に失敗しても、サービスは止まったまま
+#[test]
+fn a_failed_start_is_still_told_after_another_failed_write() {
+    for lang in LANGS {
+        for is_scheduled in [true, false] {
+            let mut app = rewrite_and_start_failed(lang, ConnectState::Connected, is_scheduled);
+            write(&mut app, lang, KEYBOARD, TextId::WriteOnly);
+            send(&mut app, vec![failed(&id(KEYBOARD)), service("skipped")]);
+            assert!(connection(&complete(&mut app)).is_none());
+            assert_shows(&mut app, lang, TextId::ResultFailed);
+            assert_start_failure_is_told(&mut app, lang, is_scheduled);
+            assert_only_a_restart_is_left(&mut app, lang);
+            assert_nowhere(&mut app, lang, &[|| TextId::ServiceNotNeeded]);
+            assert!(has_button(&mut app, lang, TextId::Retry));
+            assert_rows(&mut app, lang, &[(KEYBOARD, Row::NeedsRestart)]);
+            to_result(&mut app, KEYBOARD);
+            assert_restart_brings_back_the_connected_device(&mut app, lang);
+        }
+    }
+}
+
+// N-1107、K-24: C は接続済みの MOUSE、D は対応サービスを引き継いだ KEYBOARD、B は SPEAKER
+#[test]
+fn a_failed_start_is_told_on_every_other_device() {
+    for lang in LANGS {
+        // どのデバイスの結果から再起動しても同じ
+        for restarted in [MOUSE, KEYBOARD, SPEAKER] {
+            let mut app = listed(lang, &[KEYBOARD]);
+            let session = write_and_connect(&mut app, lang, MOUSE);
+            end_with(&mut app, session, MOUSE, ConnectState::Connected);
+            write(&mut app, lang, KEYBOARD, TextId::WriteAndRestart);
+            send(
+                &mut app,
+                vec![
+                    replaced(&id(KEYBOARD), "kept", TIME),
+                    service("restarted"),
+                    power("ok"),
+                    reconnect(KEYBOARD, "connected"),
+                ],
+            );
+            assert!(connection(&complete(&mut app)).is_none());
+            assert_rows(&mut app, lang, &[(MOUSE, Row::Done), (KEYBOARD, Row::Done)]);
+
+            write(&mut app, lang, SPEAKER, TextId::WriteAndRestart);
+            send(&mut app, vec![created(&id(SPEAKER)), start_failed(true)]);
+            assert!(connection(&complete(&mut app)).is_none());
+            assert_rows(
+                &mut app,
+                lang,
+                &[
+                    (MOUSE, Row::NeedsRestart),
+                    (KEYBOARD, Row::NeedsRestart),
+                    (SPEAKER, Row::NeedsRestart),
+                ],
+            );
+            // 詳細でも、つながっているとは言わない
+            for device in [MOUSE, KEYBOARD] {
+                focus_device(&mut app, device);
+                let shown = detail(&mut app, 80);
+                assert!(!contains_text(&shown, text(lang, TextId::Reconnected)));
+            }
+            to_result(&mut app, MOUSE);
+            assert_start_failure_is_told(&mut app, lang, true);
+            assert_only_a_restart_is_left(&mut app, lang);
+            // 最初の接続の対象でなければ、接続の話はしない
+            to_result(&mut app, KEYBOARD);
+            assert_start_failure_is_told(&mut app, lang, true);
+            assert_nowhere(
+                &mut app,
+                lang,
+                &[
+                    || TextId::RestartAfterConnect,
+                    || TextId::RestartToConnect,
+                    || TextId::FirstConnectAfterRestart,
+                    || TextId::NoFirstConnect,
+                ],
+            );
+
+            // 接続を試すのは、まだ試していない SPEAKER だけ
+            to_result(&mut app, restarted);
+            let session = connects(&restart_now(&mut app, lang), SPEAKER);
+            let effects = end_with(&mut app, session, SPEAKER, ConnectState::Connected);
+            assert!(connection(&effects).is_none(), "済んだものを接続し直した");
+            assert_rows(
+                &mut app,
+                lang,
+                &[
+                    (MOUSE, Row::Done),
+                    (KEYBOARD, Row::Done),
+                    (SPEAKER, Row::Done),
+                ],
+            );
+            for (device, shown) in [
+                (MOUSE, TextId::FirstConnectDone),
+                (KEYBOARD, TextId::NoFirstConnect),
+            ] {
+                to_result(&mut app, device);
+                assert_start_failure_is_over(&mut app, lang);
+                assert_shows(&mut app, lang, shown);
+            }
+        }
+    }
+}
+
 // ---- 終了 ----
 
 #[track_caller]
