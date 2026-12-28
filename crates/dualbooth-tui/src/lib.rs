@@ -26,7 +26,7 @@ pub use crate::app::{App, Config, DeviceId, Effect, Environment, Event, ScreenId
 use crate::terminal::Screen;
 pub use crate::text::{Lang, TextId, text};
 pub use crate::theme::ColorMode;
-pub use crate::ui::draw;
+pub use crate::ui::{Areas, areas, draw};
 use crate::worker::Worker;
 pub use dualbooth_core::elevate::Elevator;
 
@@ -137,7 +137,7 @@ fn event_loop(mut app: App, config: Config, sandbox: Option<PathBuf>) -> std::io
                         // 認証を取り消す Ctrl+C は、このアプリにも届く。終了はしない。
                         is_interrupted.store(false, Ordering::Relaxed);
                     }
-                    Effect::Connect { session, devices } => worker.connect(session, devices),
+                    Effect::Connect { session, device } => worker.connect(session, device),
                     Effect::StopConnecting => worker.stop_connecting(),
                     Effect::FindDrives => worker.find_drives(),
                     Effect::Quit => {

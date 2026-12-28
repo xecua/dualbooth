@@ -63,7 +63,7 @@ impl Theme {
             .add_modifier(Modifier::REVERSED)
     }
 
-    /// 選択済みの行。
+    /// 進行中の表示。
     pub fn selected(self) -> Style {
         self.colored(self.bold(), Color::Cyan)
     }
@@ -93,6 +93,22 @@ impl Theme {
     /// 補足。読めなくならないよう、色は変えない。
     pub fn muted(self) -> Style {
         Style::new().add_modifier(Modifier::DIM)
+    }
+
+    /// ペインの枠。
+    pub fn border(self) -> Style {
+        self.muted()
+    }
+
+    /// モーダルの枠。
+    pub fn modal_border(self) -> Style {
+        self.colored(self.bold(), Color::Cyan)
+    }
+
+    /// モーダルの背後。反転を外し、フォーカスに見える場所を 1 か所にする。
+    pub fn backdrop(self) -> Style {
+        self.muted()
+            .remove_modifier(Modifier::BOLD | Modifier::REVERSED)
     }
 
     /// そのまま入力するコマンドと場所。
@@ -129,6 +145,9 @@ mod tests {
             theme.error(),
             theme.success(),
             theme.muted(),
+            theme.border(),
+            theme.modal_border(),
+            theme.backdrop(),
         ] {
             assert_eq!((style.fg, style.bg), (None, None));
             assert!(!style.add_modifier.is_empty());

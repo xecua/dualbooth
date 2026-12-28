@@ -1,12 +1,16 @@
-//! 全画面に共通の枠と部品。
+//! 枠と、モーダルに共通の部品。
 //!
-//! 上から、見出し、固定の行、スクロールする本文、固定の詳細、ボタン、知らせ、キー案内。
+//! モーダルは、上から、題、スクロールする本文、ボタン。知らせとキー案内は画面の下端に出す。
 
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Widget};
 
-use crate::app::{App, Notice};
-use crate::format::{self, cell, split, width, wrap};
+use crate::app::App;
+use crate::format::{cell, split, truncate, width, wrap};
 use crate::text::{Lang, TextId, text};
 use crate::theme::Theme;
 
@@ -81,6 +85,14 @@ impl Writer {
         self.styled(0, self.text(id), Style::new());
     }
 
+    /// ほかで組み立てた部分を、前に 1 行空けて足す。
+    pub fn section(&mut self, part: Self) {
+        if part.len() > 0 {
+            self.blank();
+            self.lines.extend(part.lines);
+        }
+    }
+
     /// 見出し。前に 1 行空ける。
     pub fn heading(&mut self, s: &str) {
         self.blank();
@@ -128,62 +140,160 @@ pub(crate) enum Scroll {
     Follow(usize),
 }
 
+impl Scroll {
+    /// `height` 行に `count` 行を出すときの、最初の行と、動かせる最大の行数。
+    pub fn resolve(&self, count: usize, height: usize) -> (usize, usize) {
+        let max = count.saturating_sub(height);
+        let offset = match *self {
+            Self::Offset(offset) => offset,
+            // 前後の行も見えるよう、できるだけ中央に置く。
+            Self::Follow(line) => line.saturating_sub(height / 2),
+        };
+        (offset.min(max), max)
+    }
+}
+
+/// 前後に続きがあることの案内。
+pub(super) fn more(lang: Lang, offset: usize, max: usize) -> String {
+    let mut hints = Vec::new();
+    if offset > 0 {
+        hints.push(text(lang, TextId::MoreAbove));
+    }
+    if offset < max {
+        hints.push(text(lang, TextId::MoreBelow));
+    }
+    hints.join("  ")
+}
+
+/// 枠の横線。右側に `hint` を入れる。`ends` は両端の文字。
+fn rule(buf: &mut Buffer, row: Rect, ends: [&str; 2], line: &str, hint: &str, theme: Theme) {
+    let columns = usize::from(row.width);
+    let style = buf[(row.x, row.y)].style();
+    let whole = format!(
+        "{}{}{}",
+        ends[0],
+        line.repeat(columns.saturating_sub(2)),
+        ends[1]
+    );
+    buf.set_string(row.x, row.y, whole, style);
+    if !hint.is_empty() {
+        let hint = format!(" {} ", truncate(hint, columns.saturating_sub(6)));
+        let left = columns.saturating_sub(width(&hint) + 2);
+        let x = row.x + u16::try_from(left).unwrap_or(0);
+        buf.set_string(x, row.y, hint, theme.heading());
+    }
+}
+
+/// 枠を描く。`title` は上の枠に、`hint` は下の枠の右側に入れる。
+pub(super) fn draw_box(
+    buf: &mut Buffer,
+    area: Rect,
+    (set, style): (border::Set<'_>, Style),
+    title: Line<'_>,
+    hint: &str,
+    theme: Theme,
+) {
+    Clear.render(area, buf);
+    let sides = Rect {
+        y: area.y + 1,
+        height: area.height.saturating_sub(2),
+        ..area
+    };
+    for y in sides.top()..sides.bottom() {
+        buf.set_string(area.x, y, set.vertical_left, style);
+        buf.set_string(area.right() - 1, y, set.vertical_right, style);
+    }
+    let row = |y| Rect {
+        y,
+        height: 1,
+        ..area
+    };
+    let (top, bottom) = (row(area.y), row(area.bottom() - 1));
+    buf.set_style(top, style);
+    buf.set_style(bottom, style);
+    let ends = [set.top_left, set.top_right];
+    rule(buf, top, ends, set.horizontal_top, "", theme);
+    let ends = [set.bottom_left, set.bottom_right];
+    rule(buf, bottom, ends, set.horizontal_bottom, hint, theme);
+
+    let mut title = title;
+    title.spans.insert(0, Span::raw(" "));
+    title.push_span(Span::raw(" "));
+    buf.set_line(area.x + 2, area.y, &title, area.width.saturating_sub(4));
+}
+
+/// 枠の中の行。`left` は、枠と本文の間の桁数。
+pub(super) fn draw_lines<'a>(
+    buf: &mut Buffer,
+    area: Rect,
+    left: u16,
+    lines: impl Iterator<Item = &'a Line<'static>>,
+) {
+    let columns = area.width.saturating_sub(2 + left);
+    for (y, line) in (area.y + 1..area.bottom().saturating_sub(1)).zip(lines) {
+        buf.set_line(area.x + 1 + left, y, line, columns);
+    }
+}
+
+/// モーダルの中身。
 pub(crate) struct Page {
     pub title: TextId,
-    pub is_sandbox: bool,
-    pub top: Vec<Line<'static>>,
     pub body: Vec<Line<'static>>,
     pub scroll: Scroll,
-    pub bottom: Vec<Line<'static>>,
     pub buttons: Option<Line<'static>>,
-    pub notice: Option<String>,
     pub keys: Vec<(&'static str, TextId)>,
     /// 本文の中のカーソル（行, 桁）。
     pub cursor: Option<(usize, usize)>,
 }
 
-/// 高さに合わせた配置。
+/// 端末の大きさに合わせた、モーダルの配置。
 pub(crate) struct View {
-    top: usize,
-    height: usize,
+    pub area: Rect,
+    /// 一度に見える本文の行数。
+    pub height: usize,
     offset: usize,
     pub max_scroll: usize,
 }
 
-#[cfg(test)]
-impl View {
-    /// 一度に見える本文の行数。
-    pub fn visible(&self) -> usize {
-        self.height
+/// 左右の枠と、その内側の余白。
+const SIDES: u16 = 4;
+/// 取得手順の最も長いコマンドが 1 行に入る幅。80 桁の端末でだけ、右の余白をなくす。
+const GUIDE_WIDTH: u16 = 78;
+
+/// モーダルの幅と、本文の幅。
+pub(super) fn modal_width(columns: u16, is_guide: bool) -> (u16, usize) {
+    let modal = columns.saturating_sub(6).min(100);
+    if is_guide && modal <= GUIDE_WIDTH {
+        let modal = GUIDE_WIDTH.min(columns);
+        return (modal, usize::from(modal.saturating_sub(SIDES - 1)));
     }
+    (modal, usize::from(modal.saturating_sub(SIDES)))
 }
 
 impl Page {
     pub fn new(app: &App, title: TextId, body: Vec<Line<'static>>) -> Self {
         Self {
             title,
-            is_sandbox: app.config.sandbox,
-            top: Vec::new(),
             body,
-            scroll: Scroll::Offset(app.scroll),
-            bottom: Vec::new(),
+            scroll: Scroll::Offset(app.layer().map_or(0, |l| l.scroll)),
             buttons: None,
-            notice: app.notice.map(|n| notice_text(app.config.lang, n)),
             keys: Vec::new(),
             cursor: None,
         }
     }
 
-    /// 本文のスクロールとボタンだけがある画面。
+    /// 本文のスクロールとボタンだけのモーダル。
     pub fn with_buttons(app: &App, title: TextId, writer: Writer) -> Self {
         let lang = writer.lang;
         let theme = writer.theme;
         let mut page = Self::new(app, title, writer.finish());
+        let buttons = app.buttons();
+        let focus = app.layer().map_or(0, |l| l.focus);
         let mut spans = Vec::new();
-        for (i, button) in app.buttons().into_iter().enumerate() {
+        for (i, &button) in buttons.iter().enumerate() {
             let label = text(lang, button.label());
             // 色がなくても分かるよう、フォーカスは記号でも示す。
-            let (shown, style) = if i == app.focus {
+            let (shown, style) = if i == focus {
                 (format!(">[ {label} ]<"), theme.focus())
             } else {
                 (
@@ -194,9 +304,9 @@ impl Page {
             spans.extend([Span::styled(shown, style), Span::raw(" ")]);
         }
         page.buttons = Some(Line::from(spans));
-        page.keys = vec![("↑↓", TextId::KeyScroll)];
-        if app.buttons().len() > 1 {
-            page.keys.push(("←→", TextId::KeyButtons));
+        page.keys = vec![("↑↓/jk PgUp/PgDn", TextId::KeyScroll)];
+        if buttons.len() > 1 {
+            page.keys.push(("←→/hl", TextId::KeyButtons));
         }
         page.keys.extend([
             ("Enter", TextId::KeyEnter),
@@ -207,115 +317,76 @@ impl Page {
         page
     }
 
-    pub fn layout(&self, height: u16) -> View {
-        // 見出しと罫線、本文の下の罫線、知らせ（2 行）、キー案内。
-        let fixed =
-            2 + self.top.len() + 1 + self.bottom.len() + usize::from(self.buttons.is_some());
-        let height = usize::from(height).saturating_sub(fixed + 2 + 1).max(1);
-        let max_scroll = self.body.len().saturating_sub(height);
-        let offset = match self.scroll {
-            Scroll::Offset(offset) => offset.min(max_scroll),
-            // 前後の行も見えるよう、できるだけ中央に置く。
-            Scroll::Follow(line) => line.saturating_sub(height / 2).min(max_scroll),
-        };
+    /// 高さは内容に合わせる。下端の位置を固定し、ボタンが動かないようにする。
+    pub fn layout(&self, (columns, rows): (u16, u16)) -> View {
+        // 上下の枠と、ボタンとその上の線。
+        let fixed = if self.buttons.is_some() { 4 } else { 2 };
+        let limit = usize::from(rows.saturating_sub(5));
+        let height = self.body.len().min(limit.saturating_sub(fixed)).max(1);
+        let total = height + fixed;
+        let top = (2 + (limit + 19) / 2).saturating_sub(total).max(2);
+        let (width, _) = modal_width(columns, self.title == TextId::TitleGuide);
+        let (offset, max_scroll) = self.scroll.resolve(self.body.len(), height);
+        let short = |n: usize| u16::try_from(n).unwrap_or(rows);
         View {
-            top: 2 + self.top.len(),
+            area: Rect {
+                x: columns.saturating_sub(width) / 2,
+                y: short(top),
+                width,
+                height: short(total),
+            },
             height,
             offset,
             max_scroll,
         }
     }
 
-    /// 画面の全行。
-    pub fn rows(&self, lang: Lang, theme: Theme, columns: u16, view: &View) -> Vec<Line<'static>> {
-        let columns = usize::from(columns);
-        let mut rows = vec![self.header(lang, theme, columns), rule("", columns, theme)];
-        let indent = |line: &Line<'static>| {
-            let mut line = line.clone();
-            line.spans.insert(0, Span::raw(" "));
-            line
-        };
-        rows.extend(self.top.iter().map(indent));
-        let visible = self.body.iter().skip(view.offset).take(view.height);
-        rows.extend(visible.map(indent));
-        rows.resize(view.top + view.height, Line::default());
-
-        let mut hints = Vec::new();
-        if view.offset > 0 {
-            hints.push(text(lang, TextId::MoreAbove));
+    pub fn draw(&self, view: &View, lang: Lang, theme: Theme, buf: &mut Buffer) {
+        let area = view.area;
+        // 左の枠が全角文字の右半分に重なると崩れるので、その文字を消しておく。
+        for y in area.top()..area.bottom() {
+            if area.x > 0 && width(buf[(area.x - 1, y)].symbol()) > 1 {
+                buf[(area.x - 1, y)].set_symbol(" ");
+            }
         }
-        if view.offset < view.max_scroll {
-            hints.push(text(lang, TextId::MoreBelow));
+        let hint = more(lang, view.offset, view.max_scroll);
+        let title = Line::styled(text(lang, self.title), theme.title());
+        let bottom = if self.buttons.is_some() { "" } else { &hint };
+        let style = theme.modal_border();
+        draw_box(buf, area, (border::THICK, style), title, bottom, theme);
+        let body = self.body.iter().skip(view.offset).take(view.height);
+        draw_lines(buf, area, 1, body);
+        if let Some(buttons) = &self.buttons {
+            let y = area.bottom() - 3;
+            let row = Rect {
+                y,
+                height: 1,
+                ..area
+            };
+            buf.set_style(row, style);
+            rule(buf, row, ["┠", "┨"], "─", &hint, theme);
+            buf.set_line(area.x + 2, y + 1, buttons, area.width - 3);
         }
-        rows.push(rule(&hints.join("  "), columns, theme));
-        rows.extend(self.bottom.iter().map(indent));
-        rows.extend(self.buttons.iter().map(indent));
-
-        let notice = self.notice.as_deref().map(|n| wrap(n, columns - 4));
-        for i in 0..2 {
-            let line = notice.as_ref().and_then(|n| n.get(i));
-            rows.push(line.map_or_else(Line::default, |line| {
-                let mark = if i == 0 { " ! " } else { "   " };
-                Line::styled(format!("{mark}{line}"), theme.warning())
-            }));
-        }
-        rows.push(self.footer(lang, theme));
-        rows
     }
 
     pub fn cursor_position(&self, view: &View) -> Option<(u16, u16)> {
         let (line, column) = self.cursor?;
         let row = line.checked_sub(view.offset).filter(|&r| r < view.height)?;
         Some((
-            u16::try_from(column + 1).ok()?,
-            u16::try_from(view.top + row).ok()?,
+            view.area.x + 2 + u16::try_from(column).ok()?,
+            view.area.y + 1 + u16::try_from(row).ok()?,
         ))
     }
-
-    fn header(&self, lang: Lang, theme: Theme, columns: usize) -> Line<'static> {
-        let title = format!(" dualbooth  {}", text(lang, self.title));
-        let mark = if self.is_sandbox { "[SANDBOX] " } else { "" };
-        Line::from(vec![
-            Span::styled(cell(&title, columns - width(mark)), theme.title()),
-            Span::styled(mark, theme.warning()),
-        ])
-    }
-
-    fn footer(&self, lang: Lang, theme: Theme) -> Line<'static> {
-        let mut spans = vec![Span::raw(" ")];
-        for (i, (key, label)) in self.keys.iter().enumerate() {
-            let gap = if i == 0 { "" } else { "  " };
-            spans.push(Span::raw(gap));
-            spans.push(Span::styled(*key, theme.heading()));
-            spans.push(Span::raw(format!(" {}", text(lang, *label))));
-        }
-        Line::from(spans)
-    }
 }
 
-fn notice_text(lang: Lang, notice: Notice) -> String {
-    let count = |id, count| format::fill(lang, id, &[&format::device_count(lang, count)]);
-    match notice {
-        Notice::NothingSelected => text(lang, TextId::NothingSelected).to_owned(),
-        Notice::CannotWrite => text(lang, TextId::CannotWrite).to_owned(),
-        Notice::SelectionReduced(n) => count(TextId::SelectionReduced, n),
-        Notice::NoInput => text(lang, TextId::WritingNoInput).to_owned(),
-        Notice::UnwrittenNotListed(n) => count(TextId::UnwrittenNotListed, n),
-        Notice::ConnectPending(n) => count(TextId::ConnectPending, n),
-        Notice::QuitPending => text(lang, TextId::QuitPending).to_owned(),
+/// 使えるキーの案内。
+pub(super) fn footer(lang: Lang, theme: Theme, keys: &[(&str, TextId)]) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    for (i, (key, label)) in keys.iter().enumerate() {
+        let gap = if i == 0 { "" } else { "  " };
+        spans.push(Span::raw(gap));
+        spans.push(Span::styled((*key).to_owned(), theme.heading()));
+        spans.push(Span::raw(format!(" {}", text(lang, *label))));
     }
-}
-
-/// 罫線。右側に `hint` を入れる。
-fn rule(hint: &str, columns: usize, theme: Theme) -> Line<'static> {
-    if hint.is_empty() {
-        return Line::styled("─".repeat(columns), theme.muted());
-    }
-    let hint = format!(" {hint} ");
-    let left = columns.saturating_sub(width(&hint) + 2);
-    Line::from(vec![
-        Span::styled("─".repeat(left), theme.muted()),
-        Span::styled(hint, theme.heading()),
-        Span::styled("──", theme.muted()),
-    ])
+    Line::from(spans)
 }

@@ -53,8 +53,8 @@ impl Worker {
         }
     }
 
-    pub fn connect(&self, session: u32, devices: Vec<DeviceId>) {
-        self.connector.start(session, devices);
+    pub fn connect(&self, session: u32, device: DeviceId) {
+        self.connector.start(session, device);
     }
 
     /// 後始末を待たずに戻る。
@@ -160,7 +160,7 @@ fn spawn_drive_finder(events: Sender<Event>, sandbox: Option<PathBuf>) -> Sender
 /// BlueZ への操作が重ならないよう、1 つのスレッドで順に行う。やめた直後に始め直しても、
 /// 前の後始末が終わってから始まる。
 struct Connector {
-    jobs: Sender<(u32, Vec<DeviceId>)>,
+    jobs: Sender<(u32, DeviceId)>,
     /// 続けてよい `session`。0 なら、どれも続けない。
     wanted: Arc<AtomicU32>,
     /// 接続している間は、スレッドが持ち続ける。
@@ -170,12 +170,12 @@ struct Connector {
 impl Connector {
     /// sandbox では、偽物がなくても実機の `busctl` を使わない。
     fn new(events: Sender<Event>, sandbox: Option<PathBuf>) -> Self {
-        let (jobs, requests) = channel::<(u32, Vec<DeviceId>)>();
+        let (jobs, requests) = channel::<(u32, DeviceId)>();
         let wanted = Arc::new(AtomicU32::new(0));
         let is_busy = Arc::new(Mutex::new(()));
         let (current, busy) = (Arc::clone(&wanted), Arc::clone(&is_busy));
         thread::spawn(move || {
-            for (session, devices) in requests {
+            for (session, device) in requests {
                 let _guard = busy.lock();
                 let is_cancelled = || current.load(Ordering::Relaxed) != session;
                 let (busctl, time_scale) = connection_tools(sandbox.as_deref());
@@ -189,7 +189,7 @@ impl Connector {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     connect_devices(
                         busctl.as_ref(),
-                        &devices,
+                        &[device],
                         time_scale,
                         &is_cancelled,
                         &mut report,
@@ -205,9 +205,9 @@ impl Connector {
         }
     }
 
-    fn start(&self, session: u32, devices: Vec<DeviceId>) {
+    fn start(&self, session: u32, device: DeviceId) {
         self.wanted.store(session, Ordering::Relaxed);
-        let _ = self.jobs.send((session, devices));
+        let _ = self.jobs.send((session, device));
     }
 
     fn stop(&self) {
@@ -337,7 +337,7 @@ mod tests {
         // 偽物がなければ、実機のものを探さずにあきらめる。
         let (sender, events) = channel();
         let connector = Connector::new(sender, Some(sandbox.path().to_owned()));
-        connector.start(1, vec![device()]);
+        connector.start(1, device());
         assert_eq!(
             events_until_finished(&events),
             [(1, Some(ConnectState::Unavailable)), (1, None)]
@@ -371,12 +371,12 @@ mod tests {
         );
         let (sender, events) = channel();
         let connector = Connector::new(sender, Some(sandbox.path().to_owned()));
-        connector.start(1, vec![device()]);
+        connector.start(1, device());
         while !sandbox.path().join("hung").exists() {
             thread::sleep(Duration::from_millis(5));
         }
         connector.stop();
-        connector.start(2, vec![device()]);
+        connector.start(2, device());
         let first = events_until_finished(&events);
         assert_eq!(first.last(), Some(&(1, None)));
         assert_eq!(first[first.len() - 2], (1, Some(ConnectState::Waiting)));

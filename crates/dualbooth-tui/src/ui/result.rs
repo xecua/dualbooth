@@ -1,466 +1,462 @@
-//! 書き込み中の画面と、結果の画面。
+//! 1 台分の、書き込みの進行と結果。
 
-use dualbooth_core::protocol::{
-    DeviceResult, PowerResult, ReconnectResult, Request, ServiceResult, StageName,
-};
-use dualbooth_core::{BdAddr, ConnectState, Source};
+use dualbooth_core::protocol::{DeviceResult, ReconnectResult, Request, ServiceResult, StageName};
+use dualbooth_core::{BdAddr, ConnectState};
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
 
 use super::page::{Page, Writer};
-use crate::app::{App, Button, DeviceId, NextStep, Outcome, RestartNeed, Undo, Written};
-use crate::format;
+use crate::app::{App, Button, DeviceId, NextStep, Record, RestartNeed, Undo};
+use crate::format::{self, NAME_LIMIT};
 use crate::text::TextId;
 
-pub(super) fn writing(app: &App, mut w: Writer) -> Page {
-    let Some(run) = &app.run else {
-        return Page::new(app, TextId::TitleWriting, w.finish());
-    };
-    if run.is_authenticated {
-        w.paragraph(TextId::WritingLead);
-    } else {
+/// 補助コマンドが結果を返すまで。閉じられない。
+pub(super) fn writing(app: &App, id: DeviceId, mut w: Writer) -> Page {
+    title(app, id, &mut w);
+    steps(&running_steps(app), &mut w);
+    w.blank();
+    if app.run.as_ref().is_some_and(|r| !r.is_authenticated) {
         w.paragraph(TextId::AuthWaiting);
     }
-    w.blank();
-    let stages: &[Option<StageName>] = match &run.request {
-        Request::Write { restart: true, .. } => &[
-            None,
-            Some(StageName::Stopping),
-            Some(StageName::Writing),
-            Some(StageName::Starting),
-        ],
-        Request::Write { .. } => &[None, Some(StageName::Writing)],
-        Request::Restart { .. } => &[Some(StageName::Stopping), Some(StageName::Starting)],
-    };
-    let current = stages.iter().position(|&s| s == run.stage);
-    let label = |stage| {
-        w.text(match stage {
-            None => TextId::StagePrepare,
-            Some(StageName::Stopping) => TextId::StageStop,
-            Some(StageName::Writing) => TextId::StageWrite,
-            Some(StageName::Starting) => TextId::StageStart,
-        })
-    };
-    let columns = stages.iter().map(|&s| format::width(label(s))).max();
-    let rows: Vec<(String, Style)> = stages
-        .iter()
-        .enumerate()
-        .map(|(i, &stage)| {
-            let (state, style) = match current {
-                Some(c) if run.is_authenticated && i < c => (TextId::StageDone, w.theme.success()),
-                Some(c) if run.is_authenticated && i == c => {
-                    (TextId::StageRunning, w.theme.selected())
-                }
-                _ => (TextId::StageWaiting, Style::new()),
-            };
-            let label = format::cell(label(stage), columns.unwrap_or(0));
-            (format!("{label}  {}", w.text(state)), style)
-        })
-        .collect();
-    for (row, style) in rows {
-        w.styled(2, &row, style);
-    }
+    w.paragraph(TextId::WritingNoInput);
     Page::new(app, TextId::TitleWriting, w.finish())
 }
 
-/// 80×24 の 1 画面目で、今すること、書けなかったデバイス、戻し方が分かる順に並べる。
-pub(super) fn page(app: &App, mut w: Writer) -> Page {
-    summary(app, &mut w);
-    w.blank();
-    connections(app, &mut w);
-    service(app, &mut w);
-    undo_first(app, &mut w);
-    remarks(app, &mut w);
-    undo_details(app, &mut w);
-    devices(app, &mut w);
-    reconnected(app, &mut w);
-    Page::with_buttons(app, TextId::TitleResult, w)
+/// 80×24 でスクロールせずに、今することと戻し方が分かる順に並べる。
+pub(super) fn page(app: &App, id: DeviceId, mut w: Writer) -> Page {
+    title(app, id, &mut w);
+    let Some(record) = app.records.get(id) else {
+        return Page::with_buttons(app, TextId::TitleResult, w);
+    };
+    let progress = finished_steps(app, id, record);
+    if let Some(progress) = &progress {
+        steps(progress, &mut w);
+    } else {
+        outcome(app, id, record, false, &mut w);
+        connection(app, id, &mut w);
+    }
+    let mut now = w.fresh();
+    what_to_do(app, id, record, &mut now);
+    w.section(now);
+
+    // 再起動するコマンドは、要るときだけ先に出す。
+    let is_restart_needed = app.restart_need(id) != RestartNeed::NotNeeded;
+    let mut commands = w.fresh();
+    if is_restart_needed {
+        restart_command(app, id, &mut commands);
+    }
+    undo_first(app, record, &mut commands);
+    w.section(commands);
+
+    let mut rest = w.fresh();
+    remarks(app, id, record, &mut rest);
+    w.section(rest);
+    let mut devices = w.fresh();
+    // 結果では、この 1 台の状態は「接続」に出ている。
+    let shown = progress.is_none().then_some(id.1);
+    reconnected(app, record, shown, &mut devices);
+    w.section(devices);
+    let mut undos = w.fresh();
+    undo_later(app, record, &mut undos);
+    w.section(undos);
+    let mut origin = w.fresh();
+    source(app, id, record, &mut origin);
+    w.section(origin);
+    let title = if progress.is_some() {
+        TextId::TitleWriting
+    } else {
+        TextId::TitleResult
+    };
+    Page::with_buttons(app, title, w)
 }
 
-/// 書けた台数と、書けなかった台数、その名前。
-fn summary(app: &App, w: &mut Writer) {
-    let lang = w.lang;
-    let outcome = &app.outcome;
-    let written = outcome.written_count();
-    let unwritten = outcome.unwritten();
-    let count = |label, n| format::label_value(lang, label, &format::device_count(lang, n));
-    let mut line = Line::default();
-    if written > 0 {
-        let text = count(TextId::SummaryWritten, written);
-        line.push_span(Span::styled(text, w.theme.success()));
-    }
-    if !unwritten.is_empty() {
-        if written > 0 {
-            line.push_span(Span::raw("   "));
+/// 詳細ペインの「このアプリでの結果」。
+pub(super) fn brief(app: &App, id: DeviceId, w: &mut Writer) {
+    let is_writing = app
+        .run
+        .as_ref()
+        .is_some_and(|r| r.device == id && !r.has_result);
+    match app.records.get(id) {
+        _ if is_writing => w.styled(0, w.text(TextId::WritingNow), w.theme.selected()),
+        Some(record) => {
+            outcome(app, id, record, true, w);
+            connection(app, id, w);
         }
-        let text = count(TextId::SummaryNotWritten, unwritten.len());
-        line.push_span(Span::styled(format!("! {text}"), w.theme.warning()));
+        None => {
+            w.paragraph(TextId::NotWrittenYet);
+            connection(app, id, w);
+        }
     }
-    if !line.spans.is_empty() {
-        w.line(line);
+    if matches!(connection_state(app, id), Some((TextId::WakeDevice, _))) {
+        w.warning(w.text(TextId::WakeDeviceHelp));
     }
-    if !unwritten.is_empty() {
-        let names: Vec<String> = unwritten
-            .iter()
-            .map(|&(id, _)| format::short_name(lang, app.result_name(id)))
-            .collect();
-        let line = format::names_line(lang, None, &names, w.columns - 2);
-        w.styled(2, &line, Style::new());
+    if let Some(record) = app.records.get(id) {
+        let mut undo = w.fresh();
+        undo_first(app, record, &mut undo);
+        w.section(undo);
     }
 }
 
-/// 使用中だったデバイスの再接続か、最初の接続の状態。
-struct Connection<'a> {
-    name: Option<&'a str>,
-    address: BdAddr,
-    state: TextId,
-    progress: Progress,
+fn title(app: &App, id: DeviceId, w: &mut Writer) {
+    let name = format::short_name(w.lang, app.name(id));
+    w.styled(0, &format!("{name}  {}", id.1), w.theme.heading());
 }
 
-/// 並べる順。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+// ---- 段階 ----
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Progress {
-    Trying,
-    Unfinished,
-    Done,
+    Waiting,
+    Running,
+    Finished,
+}
+
+type Step = (TextId, Progress);
+
+/// 段階の一覧。状態の桁をそろえる。
+fn steps(steps: &[Step], w: &mut Writer) {
+    let columns = steps.iter().map(|&(id, _)| format::width(w.text(id)));
+    let columns = columns.max().unwrap_or(0);
+    for &(id, progress) in steps {
+        let (state, style) = match progress {
+            Progress::Waiting => (TextId::StageWaiting, Style::new()),
+            Progress::Running => (TextId::StageRunning, w.theme.selected()),
+            Progress::Finished => (TextId::StageDone, w.theme.success()),
+        };
+        let label = format::cell(w.text(id), columns);
+        w.styled(0, &format!("{label}  {}", w.text(state)), style);
+    }
+}
+
+/// 補助コマンドが結果を返すまでの段階。
+fn running_steps(app: &App) -> Vec<Step> {
+    let Some(run) = &app.run else {
+        return vec![];
+    };
+    let stop = (TextId::StageStop, Some(StageName::Stopping));
+    let write = (TextId::StageWrite, Some(StageName::Writing));
+    let start = (TextId::StageStart, Some(StageName::Starting));
+    let mut stages = vec![(TextId::StepAuth, None)];
+    let restarts = match &run.request {
+        Request::Write { restart: true, .. } => {
+            stages.extend([stop, write, start]);
+            true
+        }
+        Request::Write { .. } => {
+            stages.push(write);
+            false
+        }
+        Request::Restart { .. } => {
+            stages.extend([stop, start]);
+            true
+        }
+    };
+    let position = stages.iter().position(|&(_, stage)| stage == run.stage);
+    // 認証が済んでから最初の段階が届くまでは、次の段階の準備をしている。
+    let is_preparing = run.is_authenticated && run.stage.is_none();
+    let current = position.unwrap_or(0) + usize::from(is_preparing);
+    let mut steps: Vec<Step> = stages
+        .iter()
+        .enumerate()
+        .map(|(i, &(id, _))| {
+            let progress = match i.cmp(&current) {
+                std::cmp::Ordering::Less => Progress::Finished,
+                std::cmp::Ordering::Equal => Progress::Running,
+                std::cmp::Ordering::Greater => Progress::Waiting,
+            };
+            (id, progress)
+        })
+        .collect();
+    if restarts {
+        steps.push((TextId::StepConnect, Progress::Waiting));
+    }
+    steps
+}
+
+/// サービスの結果が届いてから、すべて終わるまでの段階。順調に進んでいるときだけ示し、
+/// 失敗があれば結果のほうを示す。
+fn finished_steps(app: &App, id: DeviceId, record: &Record) -> Option<Vec<Step>> {
+    let is_finishing = app.run.as_ref().is_some_and(|r| r.device == id);
+    let is_connecting = app.attempted() == Some(id);
+    let is_restarted = record.service_result() == Some(ServiceResult::Restarted);
+    let is_clean = record.is_written()
+        && !record.has_died
+        && (is_restarted
+            || (is_connecting && record.service_result() != Some(ServiceResult::StartFailed)));
+    if !(is_finishing || is_connecting) || !is_clean {
+        return None;
+    }
+    let mut stages = vec![TextId::StepAuth];
+    if is_restarted {
+        stages.push(TextId::StageStop);
+    }
+    if !record.was_restart_only {
+        stages.push(TextId::StageWrite);
+    }
+    if is_restarted {
+        stages.push(TextId::StageStart);
+    }
+    let done = stages.into_iter().map(|id| (id, Progress::Finished));
+    let mut steps: Vec<Step> = done.collect();
+    if record.is_target() {
+        let is_trying = matches!(reconnect_of(app, id.1), Some(ReconnectResult::Trying));
+        let progress = if record.connect.is_done() {
+            Progress::Finished
+        } else if is_connecting || is_trying {
+            Progress::Running
+        } else {
+            Progress::Waiting
+        };
+        steps.push((TextId::StepConnect, progress));
+    }
+    Some(steps)
+}
+
+// ---- 結果 ----
+
+/// 書き込みの結果とサービスについての文。`is_brief` なら、問題のないサービスには触れない。
+fn outcome(app: &App, id: DeviceId, record: &Record, is_brief: bool, w: &mut Writer) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tone {
+        Good,
+        Warning,
+        Error,
+    }
+    // 途中で終わったときは、成功だけが目立たないよう、続きの警告と 1 つの段落にする。
+    let written = if record.has_died {
+        Tone::Warning
+    } else {
+        Tone::Good
+    };
+    let (result, tone) = match record.result {
+        Some(DeviceResult::Created) => (TextId::ResultCreated, written),
+        Some(DeviceResult::Replaced) => (TextId::ResultReplaced, written),
+        Some(DeviceResult::AlreadyExists) => (TextId::ResultAlreadyExists, Tone::Warning),
+        Some(DeviceResult::Failed) => (TextId::ResultFailed, Tone::Error),
+        None => (TextId::ErrHelperDied, Tone::Error),
+    };
+    let mut parts = vec![(result, tone)];
+    if record.has_died && result != TextId::ErrHelperDied {
+        parts.push((TextId::ErrHelperDied, Tone::Warning));
+    }
+    for text in app.records.service_texts(id, app.env.systemd) {
+        let tone = match text {
+            TextId::ServiceRestarted | TextId::RestartedLater | TextId::ServiceNotNeeded => {
+                Tone::Good
+            }
+            TextId::ServiceStartFailed => Tone::Error,
+            _ => Tone::Warning,
+        };
+        // 次のコマンドを指す文なので、コマンドの見出しにする。
+        if text != TextId::RestartIfNotDone && !(is_brief && tone == Tone::Good) {
+            parts.push((text, tone));
+        }
+    }
+    // 良い知らせと悪い知らせは、別の段落にする。
+    for group in parts.chunk_by(|a, b| (a.1 == Tone::Good) == (b.1 == Tone::Good)) {
+        let texts: Vec<String> = match group {
+            // 1 つの項目としてだけ出すときは、句点を付けない。
+            [(id, Tone::Good)] if is_brief => vec![w.text(*id).to_owned()],
+            _ => group
+                .iter()
+                .map(|&(id, _)| format::sentence(w.lang, id))
+                .collect(),
+        };
+        let text = format::sentences(w.lang, &texts);
+        let has_error = group.iter().any(|&(_, tone)| tone == Tone::Error);
+        if group[0].1 == Tone::Good {
+            // 書けなかった後の補足は、成功に見せない。
+            let style = if tone == Tone::Good {
+                w.theme.success()
+            } else {
+                Style::new()
+            };
+            w.styled(0, &text, style);
+        } else if has_error {
+            w.hanging("! ", &text, w.theme.error());
+        } else {
+            w.warning(&text);
+        }
+    }
+    if !record.is_written() && record.success.is_some() {
+        w.paragraph(TextId::ResultStillWritten);
+    }
+}
+
+/// 使用中だったデバイスの復帰。戻っていないという結果があれば、それを優先する。
+fn reconnect_of(app: &App, address: BdAddr) -> Option<ReconnectResult> {
+    let results = app.records.iter().flat_map(|(_, r)| &r.reconnect);
+    let results = results.filter(|(a, _)| *a == address).map(|&(_, r)| r);
+    results.min_by_key(|r| *r == ReconnectResult::Connected)
 }
 
 fn reconnect_state(result: ReconnectResult) -> (TextId, Progress) {
     match result {
-        ReconnectResult::Trying => (TextId::Reconnecting, Progress::Trying),
-        ReconnectResult::Connected => (TextId::Reconnected, Progress::Done),
+        ReconnectResult::Trying => (TextId::Reconnecting, Progress::Running),
+        ReconnectResult::Connected => (TextId::Reconnected, Progress::Finished),
         ReconnectResult::Failed | ReconnectResult::NotFound => {
-            (TextId::WakeDevice, Progress::Unfinished)
+            (TextId::WakeDevice, Progress::Waiting)
         }
     }
 }
 
-fn first_state(app: &App, id: DeviceId) -> (TextId, Progress) {
-    use Progress::{Done, Trying, Unfinished};
-    match app.connect_state(id) {
-        ConnectState::Waiting if app.is_queue_moving() => (TextId::ConnectWaiting, Unfinished),
-        ConnectState::Waiting => (TextId::ConnectNotYet, Unfinished),
-        ConnectState::Connecting => (TextId::Connecting, Trying),
-        ConnectState::Connected => (TextId::Reconnected, Done),
-        ConnectState::Ready => (TextId::ConnectReady, Done),
-        ConnectState::Failed => (TextId::ConnectFailed, Unfinished),
-        ConnectState::KeyRejected => (TextId::ConnectKeyRejected, Unfinished),
-        ConnectState::PowerOff => (TextId::ConnectPowerOff, Unfinished),
-        ConnectState::NotFound => (TextId::ConnectNotFound, Unfinished),
-        ConnectState::Unavailable => (TextId::ConnectUnavailable, Unfinished),
+fn first_state(app: &App, id: DeviceId, state: ConnectState) -> (TextId, Progress) {
+    use Progress::{Finished, Running, Waiting};
+    match state {
+        ConnectState::Waiting if app.is_waiting(id) => (TextId::ConnectWaiting, Waiting),
+        ConnectState::Waiting if app.attempted() == Some(id) => (TextId::Connecting, Running),
+        ConnectState::Waiting => (TextId::ConnectNotYet, Waiting),
+        ConnectState::Connecting => (TextId::Connecting, Running),
+        ConnectState::Connected => (TextId::Reconnected, Finished),
+        ConnectState::Ready => (TextId::ConnectReady, Finished),
+        ConnectState::Failed => (TextId::ConnectFailed, Waiting),
+        ConnectState::KeyRejected => (TextId::ConnectKeyRejected, Waiting),
+        ConnectState::PowerOff => (TextId::ConnectPowerOff, Waiting),
+        ConnectState::NotFound => (TextId::ConnectNotFound, Waiting),
+        ConnectState::Unavailable => (TextId::ConnectUnavailable, Waiting),
+    }
+}
+
+/// 接続の状態。最初の接続の対象でも、始まるまでは、補助コマンドの再接続の経過を示す。
+fn connection_state(app: &App, id: DeviceId) -> Option<(TextId, Progress)> {
+    // サービスが止まっているか、再起動していない間は、つながっているように見せない。
+    let is_restart_needed = app.restart_need(id) == RestartNeed::Needed;
+    let is_stale = is_restart_needed || app.records.service_down.is_some();
+    let returned = || {
+        let result = reconnect_of(app, id.1)?;
+        (result != ReconnectResult::Connected || !is_stale).then(|| reconnect_state(result))
+    };
+    let Some(record) = app.records.get(id).filter(|r| r.is_target()) else {
+        return returned();
+    };
+    // 再起動するまでは、始まらない。
+    if is_restart_needed {
+        return None;
+    }
+    let state = first_state(app, id, record.connect);
+    if app.run.is_some() && !record.connect.is_done() {
+        return returned().or(Some(state));
+    }
+    Some(state)
+}
+
+fn connection(app: &App, id: DeviceId, w: &mut Writer) {
+    if let Some((state, progress)) = connection_state(app, id) {
+        let line = format::label_value(w.lang, TextId::ConnectionLabel, w.text(state));
+        w.styled(0, &line, state_style(progress, w));
     }
 }
 
 fn state_style(progress: Progress, w: &Writer) -> Style {
     match progress {
-        Progress::Trying => w.theme.selected(),
-        Progress::Unfinished => w.theme.warning(),
-        Progress::Done => w.theme.success(),
+        Progress::Running => w.theme.selected(),
+        Progress::Waiting => w.theme.warning(),
+        Progress::Finished => w.theme.success(),
     }
 }
 
-/// 補助コマンドが再接続を試した結果。
-fn reconnect_of(app: &App, address: BdAddr) -> Option<(TextId, Progress)> {
-    let mut results = app.outcome.reconnect.iter();
-    let result = results.find(|(a, _)| *a == address)?.1;
-    Some(reconnect_state(result))
-}
+// ---- 今すること ----
 
-/// 最初の接続の対象の状態。始まるまでは、補助コマンドの再接続の経過を示す。
-fn target_state(app: &App, id: DeviceId) -> (TextId, Progress) {
-    let is_before_start = app.run.is_some();
-    is_before_start
-        .then(|| reconnect_of(app, id.1))
-        .flatten()
-        .unwrap_or_else(|| first_state(app, id))
-}
-
-/// 使用中だったデバイスと最初の接続の対象を、まとめて並べたもの。
-fn all_connections(app: &App) -> Vec<Connection<'_>> {
-    let mut connections: Vec<Connection<'_>> = app
-        .connection_targets()
-        .map(|id| {
-            let (state, progress) = target_state(app, id);
-            Connection {
-                name: app.result_name(id),
-                address: id.1,
-                state,
-                progress,
-            }
-        })
-        .collect();
-    for &(address, result) in &app.outcome.reconnect {
-        if connections.iter().all(|c| c.address != address) {
-            let (state, progress) = reconnect_state(result);
-            connections.push(Connection {
-                name: app.reconnected_name(address),
-                address,
-                state,
-                progress,
-            });
+fn what_to_do(app: &App, id: DeviceId, record: &Record, w: &mut Writer) {
+    let step = app.next_step(id);
+    if let Some(step) = step {
+        next_step(app, id, step, w);
+    } else if record.success.is_none() {
+        if record.is_unsettled() {
+            w.warning(w.text(TextId::HintDied));
+        }
+        let is_own_run = app.run.as_ref().is_some_and(|r| r.device == id);
+        if is_own_run && record.reconnect.is_empty() {
+            w.note(TextId::PowerChecking);
         }
     }
-    connections.sort_by_key(|c| c.progress);
-    connections
-}
-
-/// 今することと、デバイスごとの状態。
-fn connections(app: &App, w: &mut Writer) {
-    /// 1 画面目に並べる台数。
-    const SHOWN: usize = 3;
-    let step = app.next_step();
-    let connections = all_connections(app);
-    let is_settling = app.run.is_some() && app.outcome.reconnect.is_empty() && step.is_none();
-    if step.is_none() && connections.is_empty() && !is_settling {
-        return;
+    let buttons = app.result_buttons(id);
+    if record.result == Some(DeviceResult::AlreadyExists) && buttons.contains(&Button::Retry) {
+        w.note(TextId::ResultRetryExists);
     }
-    w.styled(0, w.text(TextId::HeadingFirstConnect), w.theme.heading());
-    if let Some(step) = step.filter(|&s| s != NextStep::Done) {
-        next_step(app, step, w);
+    // 順番待ちの案内には、同じことが書いてある。
+    let is_told = matches!(step, Some(NextStep::WaitInLine(_)));
+    if let Some(attempt) = app.attempted()
+        && attempt != id
+        && !is_told
+        && (buttons.contains(&Button::ConnectAgain) || buttons.contains(&Button::RestartNow))
+    {
+        w.warning(&named(app, TextId::OtherConnecting, attempt));
     }
-    if is_settling {
-        w.note(TextId::PowerChecking);
+    if app.records.is_power_lost() {
+        w.warning(w.text(TextId::PowerNotRestored));
     }
-    if connections.iter().any(|c| c.state == TextId::WakeDevice) {
+    let is_away =
+        |r: &ReconnectResult| matches!(r, ReconnectResult::Failed | ReconnectResult::NotFound);
+    if record.reconnect.iter().any(|(_, result)| is_away(result)) {
         w.warning(w.text(TextId::WakeDeviceHelp));
     }
-    // 読み飛ばされないよう、利用者がすることの後に出す。
-    if step == Some(NextStep::Done) {
-        w.styled(0, w.text(TextId::FirstConnectDone), w.theme.success());
-    }
-    // 再起動するまでは、何台あっても同じ状態なので出さない。
-    if step == Some(NextStep::Restart) {
-        return;
-    }
-    let shown = if connections.len() > SHOWN {
-        SHOWN
-    } else {
-        connections.len()
-    };
-    connection_rows(&connections[..shown], &connections, w);
-    if shown < connections.len() {
-        let others = (connections.len() - shown).to_string();
-        let line = format::fill(w.lang, TextId::OtherDevices, &[&others]);
-        w.styled(2, &line, Style::new());
-    }
 }
 
-/// 1 台 1 行。`all` の中に同じ名前があるか、名前がなければ、アドレスを添える。
-fn connection_rows(rows: &[Connection<'_>], all: &[Connection<'_>], w: &mut Writer) {
-    for row in rows {
-        let is_unique = all.iter().filter(|c| c.name == row.name).count() == 1;
-        let address = (row.name.is_none() || !is_unique).then_some(row.address);
-        let line = format::state_row(w.lang, row.name, address, row.state);
-        w.styled(0, &line, state_style(row.progress, w));
-    }
+/// 文の中に、デバイスの名前を入れる。
+fn named(app: &App, text: TextId, id: DeviceId) -> String {
+    format::fill(app.config.lang, text, &[&app.label(id, NAME_LIMIT)])
 }
 
-fn next_step(app: &App, step: NextStep, w: &mut Writer) {
+fn next_step(app: &App, id: DeviceId, step: NextStep, w: &mut Writer) {
     let lang = w.lang;
-    let text = |id| crate::text::text(lang, id).to_owned();
-    let mut lines = match step {
+    match step {
         NextStep::Restart => {
             let how = if app.env.systemd {
                 TextId::RestartToConnect
             } else {
                 TextId::RestartManuallyToConnect
             };
-            let parts = [text(TextId::FirstConnectAfterRestart), text(how)];
-            vec![format::sentences(lang, &parts)]
+            let parts = [TextId::FirstConnectAfterRestart, how].map(|id| w.text(id));
+            w.warning(&format::sentences(lang, &parts));
         }
-        NextStep::TurnPowerOn => vec![text(TextId::FirstConnectPowerOff)],
-        NextStep::WaitForHelper => vec![text(TextId::FirstConnectSoon)],
-        NextStep::TurnDevicesOn(id, left) => {
-            let now = id.map(|id| {
-                let name = format::short_name(lang, app.result_name(id));
-                let left = format::device_count(lang, left);
-                format::fill(lang, TextId::FirstConnectNow, &[&name, &left])
-            });
-            [text(TextId::FirstConnect)]
-                .into_iter()
-                .chain(now)
-                .collect()
-        }
-        NextStep::WaitForHelperOnly => vec![text(TextId::FirstConnectWait)],
-        NextStep::Fix { key, adapter } => {
-            if key {
-                let ids = [TextId::FirstConnectKeyRejected, TextId::KeyRejectedHelp];
-                w.warning(&format::sentences(lang, &ids.map(text)));
-            }
-            if adapter {
-                w.warning(&text(if app.env.systemd {
-                    TextId::FirstConnectNotFound
-                } else {
-                    TextId::FirstConnectNotFoundManual
-                }));
-            }
-            return;
-        }
-        NextStep::ConnectManually => vec![text(TextId::FirstConnectManually)],
-        NextStep::ConnectAgain => vec![
-            text(TextId::FirstConnectPending),
-            text(TextId::FirstConnectHelp),
-        ],
-        NextStep::Done => return,
-    }
-    .into_iter();
-    if let Some(first) = lines.next() {
-        w.warning(&first);
-    }
-    for line in lines {
-        w.styled(2, &line, Style::new());
-    }
-}
-
-fn service(app: &App, w: &mut Writer) {
-    let outcome = &app.outcome;
-    // systemd がなければ、接続を試した後は、手動で再起動したかもしれない。
-    match app.restart_need() {
-        RestartNeed::Unknown => {
-            w.paragraph(TextId::RestartIfNotDone);
-            restart_command(app, w);
-            return;
-        }
-        RestartNeed::NotNeeded if outcome.needs_restart => return,
-        RestartNeed::Needed | RestartNeed::NotNeeded => {}
-    }
-    let result = outcome.service.map(|(result, _)| result);
-    match result {
-        None => w.warning(w.text(TextId::ServiceUnknown)),
-        Some(ServiceResult::Restarted) => w.paragraph(TextId::ServiceRestarted),
-        Some(ServiceResult::Skipped) if outcome.needs_restart => {
-            w.warning(w.text(TextId::ServiceSkipped));
-        }
-        Some(ServiceResult::Skipped) => w.paragraph(TextId::ServiceNotNeeded),
-        Some(ServiceResult::StopFailed) if outcome.is_restart_only => {
-            w.warning(w.text(TextId::ServiceStopFailedOnly));
-        }
-        Some(ServiceResult::StopFailed) => w.warning(w.text(TextId::ServiceStopFailed)),
-        Some(ServiceResult::StartFailed) => {
-            w.hanging("! ", w.text(TextId::ServiceStartFailed), w.theme.error());
-        }
-    }
-    if let Some((ServiceResult::StartFailed, true)) = outcome.service {
-        w.styled(2, w.text(TextId::StartRetryScheduled), Style::new());
-    }
-    if outcome.needs_restart || result == Some(ServiceResult::StopFailed) {
-        manual_restart(app, w);
-    }
-    if outcome.power == Some(PowerResult::Timeout) {
-        w.warning(w.text(TextId::PowerNotRestored));
-    }
-}
-
-/// 要約の補足。1 画面目に要るものではないので、戻し方の後に置く。
-fn remarks(app: &App, w: &mut Writer) {
-    let outcome = &app.outcome;
-    let still_written = outcome.still_written_count();
-    if still_written > 0 {
-        let count = format::device_count(w.lang, still_written);
-        let line = format::label_value(w.lang, TextId::SummaryStillWritten, &count);
-        w.hanging("- ", &line, Style::new());
-    }
-    let already_exists = |(_, r): &(DeviceId, DeviceResult)| *r == DeviceResult::AlreadyExists;
-    if outcome.unwritten().iter().any(already_exists) {
-        w.note(TextId::ResultRetryExists);
-    }
-    if app.buttons().contains(&Button::RestartNow) {
-        w.note(TextId::RestartNowNote);
-    }
-    if outcome.has_died {
-        w.warning(w.text(TextId::ErrHelperDied));
-    }
-}
-
-/// デバイスごとの結果を、読み込み元ごとにまとめて並べる。
-fn devices(app: &App, w: &mut Writer) {
-    let outcome = &app.outcome;
-    if outcome.devices.is_empty() {
-        return;
-    }
-    w.heading(w.text(TextId::HeadingWritten));
-    let targets: Vec<DeviceId> = app.connection_targets().collect();
-    let step = app.next_step();
-    // 再起動するまでは、どれも始まっていない。
-    let has_started = step != Some(NextStep::Restart);
-    let mut sources: Vec<&Option<Source>> = Vec::new();
-    for written in outcome.devices.values() {
-        if !sources.contains(&&written.source) {
-            sources.push(&written.source);
-        }
-    }
-    for source in sources {
-        if let Some(source) = source {
-            let path = source.path().to_string_lossy();
-            let line = format::label_value(w.lang, TextId::LoadingFrom, &path);
-            w.styled(0, &line, Style::new());
-        }
-        for (&id, written) in &outcome.devices {
-            if written.source == *source {
-                device(outcome, id, written, w);
-                let state = if targets.contains(&id) {
-                    has_started.then(|| target_state(app, id))
-                } else {
-                    reconnect_of(app, id.1)
-                };
-                if let Some((state, progress)) = state {
-                    device_connection(id, state, progress, step, w);
-                }
+        NextStep::RestartOnly => w.warning(w.text(TextId::RestartAfterConnect)),
+        NextStep::NoFirstConnect => w.paragraph(TextId::NoFirstConnect),
+        NextStep::Done => w.styled(0, w.text(TextId::FirstConnectDone), w.theme.success()),
+        NextStep::TurnDeviceOn => {
+            w.warning(w.text(TextId::FirstConnect));
+            w.note(TextId::ConnectingClose);
+            if app.has_queue_besides(id) {
+                w.note(TextId::StopStopsQueue);
             }
         }
-    }
-}
-
-/// 書き込んだデバイスの接続の状態。電源を入れても変わらないものには、対処も添える。
-fn device_connection(
-    id: DeviceId,
-    state: TextId,
-    progress: Progress,
-    step: Option<NextStep>,
-    w: &mut Writer,
-) {
-    let line = format::label_value(w.lang, TextId::ConnectionLabel, w.text(state));
-    w.styled(2, &line, state_style(progress, w));
-    // 同じ対処が「今すること」に出ていれば、繰り返さない。
-    let is_told = matches!(step, Some(NextStep::Fix { .. }));
-    match state {
-        TextId::ConnectKeyRejected if !is_told => {
-            w.styled(2, w.text(TextId::KeyRejectedHelp), Style::new());
+        NextStep::WaitForHelper => {
+            w.warning(w.text(TextId::FirstConnectSoon));
+            w.note(TextId::ConnectingClose);
         }
-        TextId::ConnectNotFound if !is_told => {
-            w.styled(2, w.text(TextId::NotFoundHelp), Style::new());
+        NextStep::WaitInLine(attempt) => {
+            w.warning(&named(app, TextId::FirstConnectQueued, attempt));
         }
-        TextId::ConnectUnavailable => {
-            w.styled(2, w.text(TextId::ConnectCommand), Style::new());
+        NextStep::WaitForOwnRun => w.warning(w.text(TextId::FirstConnectWait)),
+        NextStep::WaitForOtherRun(run) => w.warning(&named(app, TextId::OtherProcessing, run)),
+        NextStep::TurnPowerOn => w.warning(w.text(TextId::FirstConnectPowerOff)),
+        NextStep::ConnectManually => {
+            w.warning(w.text(TextId::FirstConnectManually));
+            w.paragraph(TextId::ConnectCommand);
             w.command(&format!("bluetoothctl connect {}", id.1));
         }
-        _ => {}
+        NextStep::FixKey => {
+            let parts = [TextId::FirstConnectKeyRejected, TextId::KeyRejectedHelp];
+            w.warning(&format::sentences(lang, &parts.map(|id| w.text(id))));
+        }
+        NextStep::FixAdapter => w.warning(w.text(match app.restart_need(id) {
+            RestartNeed::Unknown => TextId::FirstConnectNotFoundManual,
+            RestartNeed::Needed | RestartNeed::NotNeeded => TextId::FirstConnectNotFound,
+        })),
+        NextStep::ConnectAgain => {
+            w.warning(w.text(TextId::FirstConnectPending));
+            w.styled(2, w.text(TextId::FirstConnectHelp), Style::new());
+        }
     }
 }
 
-/// 書き込んでいない、使用中だったデバイスの全台。
-fn reconnected(app: &App, w: &mut Writer) {
-    let written: Vec<BdAddr> = app.outcome.devices.keys().map(|id| id.1).collect();
-    let mut connections = all_connections(app);
-    connections.retain(|c| !written.contains(&c.address));
-    if connections.is_empty() {
-        return;
-    }
-    w.heading(w.text(TextId::HeadingReconnected));
-    for connection in connections {
-        let line = format::named_device(w.lang, connection.name, connection.address);
-        w.hanging("- ", &line, w.theme.heading());
-        let state = w.text(connection.state);
-        w.styled(2, state, state_style(connection.progress, w));
-    }
-}
+// ---- コマンド ----
 
-pub(super) fn manual_restart(app: &App, w: &mut Writer) {
-    w.paragraph(TextId::RestartManually);
-    restart_command(app, w);
-}
-
-fn restart_command(app: &App, w: &mut Writer) {
+/// 手動で再起動するコマンド。
+fn restart_command(app: &App, id: DeviceId, w: &mut Writer) {
+    w.paragraph(match app.restart_need(id) {
+        RestartNeed::Unknown => TextId::RestartIfNotDone,
+        RestartNeed::Needed | RestartNeed::NotNeeded => TextId::RestartManually,
+    });
     let command = if app.env.systemd {
         "systemctl restart bluetooth"
     } else {
@@ -472,109 +468,90 @@ fn restart_command(app: &App, w: &mut Writer) {
     }
 }
 
-fn undo_command(app: &App, undo: &Undo) -> String {
+fn undo_command(app: &App, undo: &Undo, w: &mut Writer) {
     let command = format!("sh {}", format::shell_path(&undo.script));
-    format::root_command(app.elevator(), &command)
+    w.command(&format::root_command(app.elevator(), &command));
 }
 
-/// 1 画面目に出す戻し方。コマンドが複数あるときは、一部だけを実行されないよう、
-/// 個数と実行の仕方だけを示す。
-fn undo_first(app: &App, w: &mut Writer) {
-    let undos = &app.outcome.undos;
-    let [undo] = &undos[..] else {
-        if !undos.is_empty() {
-            w.blank();
-            let count = undos.len().to_string();
-            let line = format::fill(w.lang, TextId::RestoreManyBelow, &[&count]);
-            w.styled(0, &line, w.theme.heading());
-        }
+/// 最初に置き換える前の設定への戻し方。何度置き換えていても、これだけで戻る。
+fn undo_first(app: &App, record: &Record, w: &mut Writer) {
+    let Some(undo) = record.undos.first() else {
         return;
     };
-    w.blank();
     w.styled(0, w.text(TextId::RestoreWith), w.theme.heading());
-    w.command(&undo_command(app, undo));
-}
-
-/// 複数のときのコマンドの全部と、バックアップの場所。
-fn undo_details(app: &App, w: &mut Writer) {
-    if app.outcome.undos.is_empty() {
-        return;
-    }
-    if app.outcome.undos.len() > 1 {
-        w.heading(w.text(TextId::HeadingUndo));
-        undo_commands(app, w);
+    undo_command(app, undo, w);
+    w.paragraph(if record.was_created_here {
+        TextId::BackupOfWritten
     } else {
-        // コマンドは先に出しているので、バックアップを手で戻す方法と読まれないよう、見出しを付けない。
-        w.blank();
-    }
-    backups(app, w);
+        TextId::BackupAt
+    });
+    w.command(&undo.directory);
 }
 
-/// 置き換える前の設定への戻し方と、そのバックアップの場所のすべて。
-pub(super) fn undo(app: &App, w: &mut Writer) {
-    if app.outcome.undos.is_empty() {
+/// 2 回目以降の置き換えの前への戻し方。新しい順。
+fn undo_later(app: &App, record: &Record, w: &mut Writer) {
+    let later = record.undos.get(1..).unwrap_or_default();
+    if later.is_empty() {
         return;
     }
-    w.heading(w.text(TextId::HeadingUndo));
-    undo_commands(app, w);
-    backups(app, w);
-}
-
-/// 1 回しか置き換えていなければ、対象はデバイスごとの結果と同じなので書かない。
-fn undo_targets(app: &App, devices: &mut dyn Iterator<Item = &DeviceId>, w: &mut Writer) {
-    if app.outcome.undos.len() > 1 {
-        let names: Vec<String> = devices
-            .map(|id| format::device_name(w.lang, app.result_name(*id)))
-            .collect();
-        w.styled(2, &format::targets(w.lang, &names), Style::new());
+    w.paragraph(TextId::RestoreLater);
+    for undo in later.iter().rev() {
+        undo_command(app, undo, w);
     }
 }
 
-fn undo_commands(app: &App, w: &mut Writer) {
-    let undos = &app.outcome.undos;
-    w.paragraph(TextId::RestoreWith);
-    if undos.len() > 1 {
-        w.paragraph(TextId::RestoreInOrder);
-    }
-    // 新しいものから戻すと、最後に最初のバックアップの内容になる。
-    for undo in undos.iter().rev() {
-        w.command(&undo_command(app, undo));
-        undo_targets(app, &mut undo.devices.iter(), w);
-    }
-}
+// ---- 補足 ----
 
-fn backups(app: &App, w: &mut Writer) {
-    for (label, is_original) in [(TextId::BackupAt, true), (TextId::BackupOfWritten, false)] {
-        let backups = app.outcome.first_backups(is_original);
-        if !backups.is_empty() {
-            w.paragraph(label);
+fn remarks(app: &App, id: DeviceId, record: &Record, w: &mut Writer) {
+    let is_restart_needed = app.restart_need(id) != RestartNeed::NotNeeded;
+    if !is_restart_needed && record.service_result() == Some(ServiceResult::StopFailed) {
+        restart_command(app, id, w);
+    }
+    if app.result_buttons(id).contains(&Button::RestartNow) {
+        w.note(TextId::RestartNowNote);
+    }
+    if record.success.is_some_and(|s| s.has_dropped_services()) {
+        w.warning(w.text(TextId::ServicesNotKept));
+    }
+    if record.is_unsettled() {
+        if record.success.is_some() {
+            w.warning(w.text(TextId::HintDied));
         }
-        for (directory, devices) in backups {
-            w.command(directory);
-            undo_targets(app, &mut devices.iter(), w);
+        if app.env.systemd {
+            w.paragraph(TextId::CheckService);
+            w.command("systemctl status bluetooth");
         }
     }
 }
 
-/// 1 台の結果。
-pub(super) fn device(outcome: &Outcome, id: DeviceId, written: &Written, w: &mut Writer) {
-    let line = format::named_device(w.lang, written.name.as_deref(), id.1);
-    w.hanging("- ", &line, w.theme.heading());
-    match written.result {
-        DeviceResult::Created => w.styled(2, w.text(TextId::ResultCreated), w.theme.success()),
-        DeviceResult::Replaced => w.styled(2, w.text(TextId::ResultReplaced), w.theme.success()),
-        DeviceResult::AlreadyExists => w.warning_at(2, w.text(TextId::ResultAlreadyExists)),
-        DeviceResult::Failed => {
-            w.hanging("  ! ", w.text(TextId::ResultFailed), w.theme.error());
-        }
+/// この回に使用中だったデバイス。`shown` は、ほかで示しているもの。
+fn reconnected(app: &App, record: &Record, shown: Option<BdAddr>, w: &mut Writer) {
+    let rows = record.reconnect.iter();
+    let mut rows = rows
+        .filter(|(address, _)| Some(*address) != shown)
+        .peekable();
+    if rows.peek().is_none() {
+        return;
     }
-    let Some(success) = outcome.successes.get(&id) else {
+    w.styled(0, w.text(TextId::HeadingReconnected), w.theme.heading());
+    for &(address, result) in rows {
+        let (state, progress) = reconnect_state(result);
+        let name = app.reconnected_name(address);
+        let line = format::state_row(w.lang, name, address, state);
+        w.styled(0, &line, state_style(progress, w));
+    }
+}
+
+/// 書き込んだ内容の読み込み元。
+fn source(app: &App, id: DeviceId, record: &Record, w: &mut Writer) {
+    let Some(source) = &record.source else {
         return;
     };
-    if !written.is_written() {
-        w.styled(2, w.text(TextId::ResultStillWritten), Style::new());
-    }
-    if success.has_dropped_services() {
-        w.warning_at(2, w.text(TextId::ServicesNotKept));
-    }
+    // 鍵は記録に残さないので、一覧になければ、読み直すまで書き込めない。
+    w.paragraph(if app.device(id).is_some() {
+        TextId::LoadingFrom
+    } else {
+        TextId::WriteFromSource
+    });
+    w.command(&source.path().to_string_lossy());
 }
