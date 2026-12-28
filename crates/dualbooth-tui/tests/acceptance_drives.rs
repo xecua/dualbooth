@@ -438,3 +438,80 @@ fn another_location_is_read_without_a_question() {
         assert_eq!(focused(&app), Some(typical().le));
     }
 }
+
+// ---- Vim 系のキー（AC-17、K-25） ----
+
+// N-1703、K-25: 文字のキーでは入力欄に入らない
+#[test]
+fn letters_move_among_the_drives_but_never_into_the_input() {
+    let drives = [A, B, C];
+    let (j, k) = (KeyCode::Char('j'), KeyCode::Char('k'));
+    for lang in LANGS {
+        for count in 1..=drives.len() {
+            for draft in ["", "/mnt/x"] {
+                let label = format!("候補 {count} つ、入力「{draft}」");
+                let opened = || {
+                    let mut app = located(lang, &drives[..count]);
+                    if !draft.is_empty() {
+                        // 貼り付けると入力欄に移るので、最初の候補へ戻す
+                        app.update(Event::Paste(draft.to_owned()));
+                        for _ in 0..count {
+                            press(&mut app, KeyCode::Up);
+                        }
+                    }
+                    app
+                };
+                // 候補の中は、j と k で動ける
+                for (index, drive) in drives[..count].iter().enumerate() {
+                    let mut app = opened();
+                    for _ in 0..index {
+                        assert!(press(&mut app, j).is_empty());
+                    }
+                    assert_hides(&mut app, lang, TextId::ArrowToInput);
+                    assert_eq!(chosen(&mut app).as_deref(), Some(*drive), "{label}");
+                }
+                let mut app = opened();
+                for _ in 1..count {
+                    press(&mut app, j);
+                }
+                for _ in 1..count {
+                    press(&mut app, k);
+                }
+                assert_eq!(chosen(&mut app).as_deref(), Some(drives[0]), "{label}");
+
+                // 最後の候補で止まり、入力欄への移り方を知らせる
+                let mut app = opened();
+                for _ in 1..count {
+                    press(&mut app, j);
+                }
+                let last = lines(&mut app, 80, 24);
+                for _ in 0..3 {
+                    assert!(press(&mut app, j).is_empty(), "{label}");
+                    assert_shows(&mut app, lang, TextId::ArrowToInput);
+                    assert_eq!(lines(&mut app, 80, 24), last, "{label}: 動いた");
+                }
+                // 知らせは次のキーで消える。k は上へ動く
+                press(&mut app, k);
+                assert_hides(&mut app, lang, TextId::ArrowToInput);
+                for _ in 0..count {
+                    press(&mut app, j);
+                }
+                assert_shows(&mut app, lang, TextId::ArrowToInput);
+                assert_eq!(
+                    chosen(&mut app).as_deref(),
+                    Some(drives[count - 1]),
+                    "{label}: 最後の候補を読まない"
+                );
+
+                // ↓ なら今までどおり入力欄に移り、打ちかけのパスの続きに文字が入る
+                let mut app = opened();
+                for _ in 0..count {
+                    press(&mut app, KeyCode::Down);
+                }
+                assert_hides(&mut app, lang, TextId::ArrowToInput);
+                typed(&mut app, "/jk");
+                assert_eq!(chosen(&mut app), Some(format!("{draft}/jk")), "{label}");
+            }
+        }
+    }
+}

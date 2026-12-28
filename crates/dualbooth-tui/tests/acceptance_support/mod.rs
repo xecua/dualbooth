@@ -147,6 +147,26 @@ pub fn ctrl_c(app: &mut App) -> Vec<Effect> {
     )))
 }
 
+/// Vim 系の別名と、読み替え先の既存のキー（設計書 §5.6）。
+pub const ALIASES: [(KeyEvent, KeyCode); 8] = [
+    (plain('j'), KeyCode::Down),
+    (plain('k'), KeyCode::Up),
+    (plain('h'), KeyCode::Left),
+    (plain('l'), KeyCode::Right),
+    (plain('g'), KeyCode::Home),
+    (plain('G'), KeyCode::End),
+    (control('d'), KeyCode::PageDown),
+    (control('u'), KeyCode::PageUp),
+];
+
+pub const fn plain(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+}
+
+pub const fn control(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
 pub fn helper(app: &mut App, event: Value) -> Vec<Effect> {
     let event: HelperEvent =
         serde_json::from_value(event).expect("設計書 §5.3 の応答を解釈できない");

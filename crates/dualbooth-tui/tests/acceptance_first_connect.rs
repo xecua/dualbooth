@@ -1930,6 +1930,31 @@ fn quitting_with_something_left_needs_a_second_press_on_every_screen() {
     }
 }
 
+// N-1705、K-26: Vim 系のキーでも、終了の知らせを取り消す
+#[test]
+fn aliases_cancel_the_pending_quit() {
+    let q = KeyCode::Char('q');
+    for lang in LANGS {
+        for is_in_list in [true, false] {
+            for (alias, _) in ALIASES {
+                let mut app = listed(lang, &[]);
+                write_only(&mut app, lang, KEYBOARD);
+                if is_in_list {
+                    to_main(&mut app);
+                }
+                let modals = app.modals();
+                assert!(!quits(&press(&mut app, q)));
+                assert_shows(&mut app, lang, TextId::QuitPending);
+                assert!(!quits(&app.update(Event::Key(alias))));
+                assert_hides(&mut app, lang, TextId::QuitPending);
+                assert_eq!(app.modals(), modals, "{alias:?}");
+                assert!(!quits(&press(&mut app, q)), "{alias:?}: 取り消されていない");
+                assert!(quits(&press(&mut app, q)));
+            }
+        }
+    }
+}
+
 // C-16
 #[test]
 fn quitting_with_nothing_left_needs_one_press() {

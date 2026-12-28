@@ -743,3 +743,272 @@ fn letters_are_typed_into_the_location() {
         assert!(joined(&lines(&mut app, 80, 24)).contains("/tmp/oqr"));
     }
 }
+
+// ---- Vim 系のキー（AC-17） ----
+
+/// 場所の指定で、入力欄にフォーカスがある状態。
+const TYPING: [&str; 1] = ["長いパスの入力"];
+
+/// 別名と読み替え先を比べる状態。`states` に、動ける余地のあるものを足す。
+fn movable_states(lang: Lang) -> Vec<(&'static str, App)> {
+    let mut states = states(lang, ColorMode::Ansi16);
+    // 書き込み中は N-1704。場所の指定は、下で候補を 3 つにする（最後の候補での j は K-25）
+    states.retain(|(name, app)| {
+        !matches!(app.screen(), ScreenId::Writing | ScreenId::Location) && !TYPING.contains(name)
+    });
+    let mut env = environment(vec![Elevator::Sandbox]);
+    let drives = ["/mnt/a", "/mnt/b", "/mnt/c", "/mnt/d", "/mnt/e", "/mnt/f"];
+    env.drives = drives.map(Into::into).to_vec();
+    let config = Config {
+        lang,
+        color: ColorMode::Ansi16,
+        sandbox: true,
+    };
+    let mut app = App::new(config, env);
+    open_location(&mut app, 0);
+    states.push(("場所の指定（候補 6 つ）", app));
+
+    // 詳細も結果も、80×24 に収まらない
+    let result = || {
+        let mut registry = four_devices();
+        for (_, name) in &mut registry.names {
+            name.push_str(&" Long Name".repeat(12));
+        }
+        let mut app = app_with(lang, ColorMode::Ansi16, vec![Elevator::Sandbox]);
+        to_devices(&mut app, &registry, Some(bluez(&[SPEAKER])));
+        write(&mut app, lang, SPEAKER, TextId::WriteAndRestart);
+        send(
+            &mut app,
+            vec![
+                replaced(&id(SPEAKER), "none", TIME),
+                restore(TIME),
+                service("start_failed"),
+            ],
+        );
+        complete(&mut app);
+        assert_eq!(app.modals(), [ScreenId::Result]);
+        app
+    };
+    states.push(("長い結果", result()));
+    let mut app = result();
+    to_main(&mut app);
+    focus_device(&mut app, SPEAKER);
+    states.push(("長い詳細", app));
+    states
+}
+
+// N-1701: 別名は、読み替え先のキーと同じ `Effect` と同じ画面になる
+#[test]
+fn aliases_do_exactly_what_the_existing_keys_do() {
+    // 両方の向きに動けるよう、行って戻る順に押す。詳細は、フォーカスを動かす前に送る
+    const ORDER: [usize; 18] = [6, 7, 0, 0, 1, 5, 1, 4, 0, 6, 0, 6, 7, 3, 3, 2, 5, 4];
+    for lang in LANGS {
+        let mut moved = Vec::new();
+        let pairs = movable_states(lang).into_iter().zip(movable_states(lang));
+        for ((name, mut app), (_, mut other)) in pairs {
+            // 動ける量は端末の大きさで決まるので、どちらも先にそろえる
+            let mut before = screen_lines(&mut other, 80, 24);
+            assert_eq!(screen_lines(&mut app, 80, 24), before, "{name}");
+            for (step, index) in ORDER.into_iter().enumerate() {
+                let (alias, key) = ALIASES[index];
+                let label = format!("{name}: {step} 番目の {:?} と {key:?}", alias.code);
+                let effects = press(&mut other, key);
+                assert_eq!(app.update(Event::Key(alias)), effects, "{label}");
+                let after = screen_lines(&mut other, 80, 24);
+                assert_eq!(screen_lines(&mut app, 80, 24), after, "{label}");
+                assert_eq!(app.focused(), other.focused(), "{label}");
+                if after != before {
+                    moved.push((other.screen(), index));
+                }
+                before = after;
+            }
+        }
+        // 何も動かない所だけで比べていないこと
+        let text_and_buttons = [0, 1, 2, 3, 4, 5, 6, 7].as_slice();
+        let without_buttons = [0, 1, 4, 5, 6, 7].as_slice();
+        for (screen, indexes) in [
+            (ScreenId::Devices, without_buttons),
+            (ScreenId::Guide, without_buttons),
+            (ScreenId::Result, text_and_buttons),
+            (ScreenId::Source, &[0, 1]),
+            (ScreenId::Location, &[0, 1]),
+            (ScreenId::Confirm, &[2, 3]),
+            (ScreenId::Stale, &[2, 3]),
+            (ScreenId::Error, &[2, 3]),
+        ] {
+            for index in indexes {
+                assert!(
+                    moved.contains(&(screen, *index)),
+                    "{screen:?} で {:?} の動きを確かめていない",
+                    ALIASES[*index].0.code
+                );
+            }
+        }
+    }
+}
+
+// N-1702: 入力欄では、別名の文字がそのまま入る
+#[test]
+fn alias_letters_are_typed_into_the_input() {
+    let path = |effects: &[Effect]| match load_effect(effects) {
+        Some(Source::WindowsDrive(path) | Source::SystemHive(path)) => {
+            path.to_str().unwrap().to_owned()
+        }
+        _ => panic!("読み込みが始まらない"),
+    };
+    for lang in LANGS {
+        // 候補のない方法（1）と、候補から ↓ で移ったとき（0）
+        for method in [0, 1] {
+            let mut app = app(lang);
+            open_location(&mut app, method);
+            if method == 0 {
+                press(&mut app, KeyCode::Down);
+            }
+            for c in "/jkhl/gG".chars() {
+                assert!(press(&mut app, KeyCode::Char(c)).is_empty());
+            }
+            let before = lines(&mut app, 80, 24);
+            assert!(joined(&before).contains("/jkhl/gG"));
+            for c in ['d', 'u'] {
+                assert!(app.update(Event::Key(control(c))).is_empty());
+                assert_eq!(lines(&mut app, 80, 24), before, "Ctrl+{c} で変わった");
+            }
+            // カーソルは動いていない
+            press(&mut app, KeyCode::Char('j'));
+            if method == 0 {
+                // ↑ で候補へ戻れ、入力は残る
+                press(&mut app, KeyCode::Up);
+                assert!(joined(&lines(&mut app, 80, 24)).contains("/jkhl/gGj"));
+                assert_eq!(path(&press(&mut app, KeyCode::Enter)), "/mnt/windows");
+            } else {
+                assert_eq!(path(&press(&mut app, KeyCode::Enter)), "/jkhl/gGj");
+            }
+        }
+
+        // 貼り付けは、候補からでも入力欄からでも、そのまま入る
+        for is_in_input in [false, true] {
+            let mut app = app(lang);
+            open_location(&mut app, 0);
+            if is_in_input {
+                press(&mut app, KeyCode::Down);
+            }
+            app.update(Event::Paste("/mnt/jkhlgG".to_owned()));
+            assert_eq!(path(&press(&mut app, KeyCode::Enter)), "/mnt/jkhlgG");
+        }
+    }
+}
+
+// N-1706（設計レビュー r5 の m-15）: 下の入力欄にフォーカスがあっても、取得手順では別名が働く
+#[test]
+fn aliases_scroll_the_guide_over_an_input() {
+    for lang in LANGS {
+        let opened = || {
+            let mut app = app(lang);
+            // .reg の手順は、80×24 に収まらない
+            open_location(&mut app, 2);
+            for c in "/tmp/jk".chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            press(&mut app, KeyCode::Left);
+            app
+        };
+        let mut app = opened();
+        let before = screen_lines(&mut app, 80, 24);
+        press(&mut app, KeyCode::Char('?'));
+        let mut other = opened();
+        press(&mut other, KeyCode::Char('?'));
+        let mut shown = screen_lines(&mut app, 80, 24);
+        // j、k、G、g、Ctrl+d、Ctrl+u。どれも動く向きに押す
+        for index in [0, 1, 5, 4, 6, 7] {
+            let (alias, key) = ALIASES[index];
+            assert!(app.update(Event::Key(alias)).is_empty());
+            press(&mut other, key);
+            let now = screen_lines(&mut app, 80, 24);
+            assert_ne!(now, shown, "{:?} で動かない", alias.code);
+            assert_eq!(now, screen_lines(&mut other, 80, 24), "{:?}", alias.code);
+            shown = now;
+        }
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.modals(), [ScreenId::Source, ScreenId::Location]);
+        assert_eq!(screen_lines(&mut app, 80, 24), before, "入力が変わった");
+        // カーソルの位置も残っていて、文字はまた入力になる
+        press(&mut app, KeyCode::Char('g'));
+        match load_effect(&press(&mut app, KeyCode::Enter)) {
+            Some(Source::RegFile(path)) => assert_eq!(path.to_str(), Some("/tmp/jgk")),
+            _ => panic!("入力した場所を読まない"),
+        }
+    }
+}
+
+// N-1704: 80×24 未満では、別名でも何も変わらない
+#[test]
+fn aliases_do_nothing_while_the_terminal_is_too_small() {
+    for (name, mut app) in states(Lang::Ja, ColorMode::Ansi16) {
+        // 書き込み中は、大きさによらず、閉じられない理由を知らせる（N-1704 のもう 1 つ）
+        if matches!(app.screen(), ScreenId::Writing) {
+            continue;
+        }
+        let before = screen_lines(&mut app, 80, 24);
+        app.update(Event::Resize(79, 24));
+        for (alias, _) in ALIASES {
+            assert!(
+                app.update(Event::Key(alias)).is_empty(),
+                "{name}: {alias:?}"
+            );
+        }
+        app.update(Event::Resize(80, 24));
+        app.update(Event::Drives(vec!["/mnt/windows".into()]));
+        assert_eq!(screen_lines(&mut app, 80, 24), before, "{name}");
+    }
+}
+
+// N-1707: キー案内は、§5.6 の表のとおりで、欠けない
+#[test]
+fn the_key_line_tells_which_letters_work() {
+    for lang in LANGS {
+        let t = |id| text(lang, id);
+        let (enter, esc) = (t(TextId::KeyEnter), t(TextId::KeyBack));
+        let (guide, quit) = (t(TextId::KeyGuide), t(TextId::KeyQuit));
+        let (scroll, tail) = (t(TextId::KeyScroll), format!("? {guide}  q {quit}"));
+        for (name, mut app) in states(lang, ColorMode::Ansi16) {
+            for (width, height) in SIZES {
+                let modal = lines(&mut app, width, height);
+                let buttons = modal[modal.len().saturating_sub(2)].matches(" ]").count();
+                let line = screen_lines(&mut app, width, height).pop().unwrap();
+                let expected = match app.screen() {
+                    ScreenId::Writing => continue,
+                    ScreenId::Devices => format!(
+                        "↑↓/jk Home/End {}  PgUp/PgDn {}  Enter {}  o {}  {tail}",
+                        t(TextId::KeyMove),
+                        t(TextId::KeyDetail),
+                        t(TextId::KeyOpen),
+                        t(TextId::KeySource),
+                    ),
+                    ScreenId::Location if TYPING.contains(&name) => format!(
+                        "↑↓ {}  Enter {enter}  Esc {esc}  ? {guide}  Ctrl+C {quit}",
+                        t(TextId::KeyMove),
+                    ),
+                    ScreenId::Source | ScreenId::Location => format!(
+                        "↑↓/jk {}  Enter {enter}  Esc {esc}  {tail}",
+                        t(TextId::KeyMove),
+                    ),
+                    ScreenId::Loading => format!("Esc {esc}  {tail}"),
+                    ScreenId::Guide => {
+                        format!("↑↓/jk PgUp/PgDn {scroll}  Esc {esc}  q {quit}")
+                    }
+                    _ => {
+                        let move_buttons = if buttons > 1 {
+                            format!("←→/hl {}  ", t(TextId::KeyButtons))
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "↑↓/jk PgUp/PgDn {scroll}  {move_buttons}Enter {enter}  Esc {esc}  {tail}"
+                        )
+                    }
+                };
+                assert_eq!(line.trim(), expected, "{name}（{width} 桁）");
+            }
+        }
+    }
+}

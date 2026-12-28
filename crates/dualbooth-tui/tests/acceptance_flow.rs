@@ -729,6 +729,25 @@ fn writing_cannot_be_left_until_the_service_result_arrives() {
     }
 }
 
+// N-1704: 書き込み中は、Vim 系のキーでも閉じず、理由が出る
+#[test]
+fn aliases_do_nothing_while_writing() {
+    for lang in LANGS {
+        let (mut app, _) = launched(lang, vec![Elevator::Sandbox]);
+        helper(&mut app, json!({"event": "ready", "version": 1}));
+        helper(&mut app, json!({"event": "stage", "name": "writing"}));
+        let modals = app.modals();
+        let modal = lines(&mut app, 80, 24);
+        for (alias, _) in ALIASES {
+            assert!(app.update(Event::Key(alias)).is_empty(), "{alias:?}");
+            assert_eq!(app.modals(), modals, "{alias:?}");
+            assert_eq!(lines(&mut app, 80, 24), modal, "{alias:?}");
+            let shown = joined(&footer(&mut app, 80, 24));
+            assert!(contains_text(&shown, text(lang, TextId::WritingNoInput)));
+        }
+    }
+}
+
 // T-1402（終わっていない操作がないとき。あるときは C-15）
 #[test]
 fn every_other_screen_can_be_quit() {
