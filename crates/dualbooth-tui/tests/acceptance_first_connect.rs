@@ -80,7 +80,7 @@ fn replace_only(app: &mut App, lang: Lang, device: &str) {
     assert!(connection(&effects).is_none());
 }
 
-/// 結果の［今すぐ再起動］から、`done` まで。
+/// 結果の［サービスを再起動］から、`done` まで。
 #[track_caller]
 fn restart_now(app: &mut App, lang: Lang) -> Vec<Effect> {
     let effects = push_button(app, lang, TextId::RestartNow);
@@ -336,7 +336,7 @@ fn devices_written_earlier_are_connected_one_by_one_after_a_restart() {
     }
 }
 
-// T-1725: ［今すぐ再起動］から始めても同じ。選んだデバイスが先
+// T-1725: ［サービスを再起動］から始めても同じ。選んだデバイスが先
 #[test]
 fn restarting_now_connects_that_device_first_and_then_the_others() {
     let lang = Lang::Ja;
@@ -1681,7 +1681,7 @@ fn rewrite_and_start_failed(lang: Lang, state: ConnectState, is_scheduled: bool)
     app
 }
 
-/// ［今すぐ再起動］が成功すると、書けなかったことを残して、接続済みの表示に戻ること。
+/// ［サービスを再起動］が成功すると、書けなかったことを残して、接続済みの表示に戻ること。
 #[track_caller]
 fn assert_restart_brings_back_the_connected_device(app: &mut App, lang: Lang) {
     let effects = restart_now(app, lang);

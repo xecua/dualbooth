@@ -989,7 +989,7 @@ fn reconnection_progress_is_updated_on_the_result() {
         // 終了は done の前でもできる
         assert!(quits(&press(&mut reconnecting(lang), KeyCode::Char('q'))));
 
-        // 再起動しなかった場合の［今すぐ再起動］も、done の後にだけ出る
+        // 再起動しなかった場合の［サービスを再起動］も、done の後にだけ出る
         let mut app = writing_one(lang, &device, TextId::WriteOnly, &[]);
         send(&mut app, vec![created(&id(&device)), service("skipped")]);
         assert!(!has_button(&mut app, lang, TextId::RestartNow));
