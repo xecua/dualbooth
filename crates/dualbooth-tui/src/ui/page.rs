@@ -304,9 +304,9 @@ impl Page {
             spans.extend([Span::styled(shown, style), Span::raw(" ")]);
         }
         page.buttons = Some(Line::from(spans));
-        page.keys = vec![("↑↓ PgUp/PgDn", TextId::KeyScroll)];
+        page.keys = vec![("↑↓/jk PgUp/PgDn", TextId::KeyScroll)];
         if buttons.len() > 1 {
-            page.keys.push(("←→", TextId::KeyButtons));
+            page.keys.push(("←→/hl", TextId::KeyButtons));
         }
         page.keys.extend([
             ("Enter", TextId::KeyEnter),

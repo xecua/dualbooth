@@ -45,7 +45,7 @@ pub(super) fn arrange((columns, rows): (u16, u16), notice: u16, modal: Option<Re
 }
 
 pub(super) const KEYS: &[(&str, TextId)] = &[
-    ("↑↓ Home/End", TextId::KeyMove),
+    ("↑↓/jk Home/End", TextId::KeyMove),
     ("PgUp/PgDn", TextId::KeyDetail),
     ("Enter", TextId::KeyOpen),
     ("o", TextId::KeySource),

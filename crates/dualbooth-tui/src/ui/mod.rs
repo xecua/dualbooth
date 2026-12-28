@@ -137,6 +137,7 @@ fn notice_text(lang: Lang, notice: Notice) -> &'static str {
         match notice {
             Notice::CannotWrite => TextId::CannotWriteDetail,
             Notice::NoInput => TextId::WritingNoInput,
+            Notice::ArrowToInput => TextId::ArrowToInput,
             Notice::QuitPending => TextId::QuitPending,
         },
     )

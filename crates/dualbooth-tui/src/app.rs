@@ -153,6 +153,8 @@ pub(crate) enum Notice {
     CannotWrite,
     /// 書き込み中は閉じられない。
     NoInput,
+    /// 場所の入力欄には、文字のキーでは移れない。
+    ArrowToInput,
     /// 終わっていない操作がある。もう一度 q を押すと終了する。
     QuitPending,
 }
@@ -209,6 +211,26 @@ impl Plan {
             || (self.attempt.is_some() && self.attempt != before.attempt)
             || (self.has_queue && !before.has_queue)
     }
+}
+
+/// Vim 系のキーが指す、既存のキー。
+fn vim_alias(key: KeyEvent) -> Option<KeyCode> {
+    // Shift の印は端末によって付かないので、大文字と小文字だけで見分ける。
+    let modifiers = key.modifiers.difference(KeyModifiers::SHIFT);
+    let KeyCode::Char(c) = key.code else {
+        return None;
+    };
+    Some(match (c, modifiers) {
+        ('j', KeyModifiers::NONE) => KeyCode::Down,
+        ('k', KeyModifiers::NONE) => KeyCode::Up,
+        ('h', KeyModifiers::NONE) => KeyCode::Left,
+        ('l', KeyModifiers::NONE) => KeyCode::Right,
+        ('g', KeyModifiers::NONE) => KeyCode::Home,
+        ('G', KeyModifiers::NONE) => KeyCode::End,
+        ('d', KeyModifiers::CONTROL) => KeyCode::PageDown,
+        ('u', KeyModifiers::CONTROL) => KeyCode::PageUp,
+        _ => return None,
+    })
 }
 
 pub struct App {
@@ -839,14 +861,15 @@ impl App {
         if is_control && matches!(key.code, KeyCode::Char('c' | 'C')) {
             return vec![Effect::Quit];
         }
+        let is_typing = self.front() == ScreenId::Location && self.is_input_focused();
+        let alias = vim_alias(key).filter(|_| !is_typing);
         if self.screen() == ScreenId::TooSmall
-            || is_control
+            || (is_control && alias.is_none())
             || key.modifiers.contains(KeyModifiers::ALT)
         {
             return vec![];
         }
         let previous = self.notice.take();
-        let is_typing = self.front() == ScreenId::Location && self.is_input_focused();
         if key.code == KeyCode::Char('q') && !is_typing {
             // 閉じると失われるものがあれば、1 回目は知らせるだけにする。
             let is_unfinished = self.records.is_unfinished(self.env.systemd);
@@ -866,17 +889,25 @@ impl App {
             return vec![];
         }
 
+        let is_last_drive =
+            self.front() == ScreenId::Location && self.location().focus + 1 == self.drives().len();
+        if alias == Some(KeyCode::Down) && is_last_drive {
+            // 入力欄に入ると、続けて押した文字がパスに混ざる。
+            self.notice = Some(Notice::ArrowToInput);
+            return vec![];
+        }
+        let code = alias.unwrap_or(key.code);
         match self.front() {
-            ScreenId::Devices => return self.on_main_key(key.code),
-            ScreenId::Source => self.on_source_key(key.code),
-            ScreenId::Location => return self.on_location_key(key.code),
+            ScreenId::Devices => return self.on_main_key(code),
+            ScreenId::Source => self.on_source_key(code),
+            ScreenId::Location => return self.on_location_key(code),
             ScreenId::Loading => {
-                if key.code == KeyCode::Esc {
+                if code == KeyCode::Esc {
                     self.layers.pop();
                     self.abandoned_loads += 1;
                 }
             }
-            _ => return self.on_page_key(key.code),
+            _ => return self.on_page_key(code),
         }
         vec![]
     }

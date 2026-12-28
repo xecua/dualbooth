@@ -338,6 +338,108 @@ fn a_handled_device_opens_its_result() {
     assert_eq!(app.modals(), []);
 }
 
+// ---- Vim 系の別名 ----
+
+#[test]
+fn vim_keys_stand_for_the_existing_keys() {
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+    const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
+    let alias = |c, modifiers| vim_alias(KeyEvent::new(Char(c), modifiers));
+    let plain = [
+        ('j', Down),
+        ('k', KeyCode::Up),
+        ('h', KeyCode::Left),
+        ('l', Right),
+        ('g', Home),
+        ('G', KeyCode::End),
+    ];
+    for (c, code) in plain {
+        assert_eq!(alias(c, NONE), Some(code), "{c}");
+        // Shift の印は、付ける端末と付けない端末がある。
+        assert_eq!(alias(c, SHIFT), Some(code), "{c}");
+    }
+    let control = [('d', KeyCode::PageDown), ('u', KeyCode::PageUp)];
+    for (c, code) in control {
+        assert_eq!(alias(c, CONTROL), Some(code), "{c}");
+    }
+    // ほかの文字と修飾キーの組み合わせは、どれも別名ではない。
+    for c in ' '..='~' {
+        for modifiers in KeyModifiers::all().iter().chain([NONE]) {
+            for modifiers in [
+                modifiers,
+                modifiers | CONTROL,
+                modifiers | KeyModifiers::ALT,
+            ] {
+                let is_alias = match modifiers.difference(SHIFT) {
+                    NONE => plain.iter().any(|&(p, _)| p == c),
+                    CONTROL => control.iter().any(|&(p, _)| p == c),
+                    _ => false,
+                };
+                let found = alias(c, modifiers).is_some();
+                assert_eq!(found, is_alias, "{c} {modifiers:?}");
+            }
+        }
+    }
+    for code in [Down, Enter, Esc, KeyCode::PageDown] {
+        assert_eq!(vim_alias(code.into()), None);
+    }
+}
+
+#[test]
+fn modified_keys_are_ignored_except_for_the_aliases() {
+    let mut app = at_devices(&[1, 2, 3], &[]);
+    let send = |app: &mut App, c, modifiers| {
+        assert_eq!(
+            app.update(Event::Key(KeyEvent::new(Char(c), modifiers))),
+            []
+        );
+    };
+    send(&mut app, 'G', KeyModifiers::SHIFT);
+    assert_eq!(app.focused(), Some(id(3)));
+    for (c, modifiers) in [
+        ('k', KeyModifiers::CONTROL),
+        ('k', KeyModifiers::ALT),
+        ('K', KeyModifiers::SHIFT),
+        ('u', KeyModifiers::NONE),
+        ('u', KeyModifiers::CONTROL | KeyModifiers::ALT),
+    ] {
+        send(&mut app, c, modifiers);
+        assert_eq!(app.focused(), Some(id(3)), "{c} {modifiers:?}");
+    }
+    send(&mut app, 'k', KeyModifiers::NONE);
+    assert_eq!(app.focused(), Some(id(2)));
+}
+
+/// 入力欄では文字として入り、上に重ねた取得手順では別名として働く。
+#[test]
+fn vim_keys_are_typed_only_in_the_input() {
+    let mut app = app_with(vec![]);
+    press(&mut app, &[Enter, Char('j')]);
+    assert!(!app.is_input_focused(), "文字では入力欄に移らない");
+    assert_eq!(app.notice, Some(Notice::ArrowToInput));
+    press(&mut app, &[Down]);
+    assert_eq!(app.notice, None);
+    press(&mut app, &['j', 'k', 'h', 'l', 'g', 'G'].map(Char));
+    let half_page = |c| Event::Key(KeyEvent::new(Char(c), KeyModifiers::CONTROL));
+    app.update(half_page('d'));
+    app.update(half_page('u'));
+    assert_eq!(app.location().input, "jkhlgG");
+
+    // 候補のない方法では、はじめから入力欄。手順が最も長い方法で、スクロールも確かめる。
+    press(&mut app, &[Esc, Down, Down, Enter, Char('j'), Char('?')]);
+    let scroll = |app: &App| app.layer().unwrap().scroll;
+    let max = ui::max_scroll(&app);
+    assert!(max > 0);
+    press(&mut app, &[Char('G')]);
+    assert_eq!(scroll(&app), max);
+    press(&mut app, &[Char('g')]);
+    app.update(half_page('d'));
+    assert_eq!(scroll(&app), max.min(12));
+    press(&mut app, &[Char('?')]);
+    assert_eq!(app.location().input, "j");
+}
+
 // ---- 確認と書き込み ----
 
 #[test]

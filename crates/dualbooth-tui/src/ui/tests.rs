@@ -1223,9 +1223,78 @@ fn states_and_notices_fit_their_space() {
             assert!(width(&row) <= 70, "{row}");
         }
         // 知らせは 2 行まで。
-        for notice in [Notice::QuitPending, Notice::CannotWrite] {
+        for notice in [
+            Notice::QuitPending,
+            Notice::CannotWrite,
+            Notice::ArrowToInput,
+        ] {
             assert!(wrap(notice_text(lang, notice), 76).len() <= 2, "{notice:?}");
         }
+    }
+}
+
+/// 80×24 での、最前面のキー案内。
+#[track_caller]
+fn keys(app: &App) -> String {
+    check(app);
+    let page = build(app, SMALL).map(|(page, _)| page);
+    let keys = page.as_ref().map_or(panes::KEYS, |p| &p.keys);
+    let line = page::footer(app.config.lang, theme(app), keys).to_string();
+    assert!(width(&line) <= 80, "{} 桁: {line}", width(&line));
+    line
+}
+
+/// Vim 系のキーは、矢印の後に添える。入力欄では文字として入るので出さない。
+#[test]
+fn the_keys_of_every_screen_fit() {
+    for lang in LANGS {
+        let mut app = app(lang, SMALL);
+        let app = &mut app;
+        // 入手方法、場所の指定の候補。
+        assert!(keys(app).starts_with(" ↑↓/jk "));
+        press(app, &[Enter]);
+        assert!(keys(app).starts_with(" ↑↓/jk "));
+        press(app, &[Down]);
+        let input = keys(app);
+        assert!(
+            input.starts_with(" ↑↓ ") && !input.contains("jk"),
+            "{input}"
+        );
+        assert!(
+            input.contains("Ctrl+C") && !input.contains(" q "),
+            "{input}"
+        );
+        press(app, &[Char('?')]);
+        assert!(keys(app).starts_with(" ↑↓/jk PgUp/PgDn "));
+        press(app, &[Esc, Home, Char('/'), Enter]);
+        assert_eq!(app.screen(), ScreenId::Loading);
+        assert!(!keys(app).contains("jk"));
+        app.update(Event::Loaded(Ok(loaded())));
+        assert_eq!(app.screen(), ScreenId::Stale);
+        assert!(keys(app).contains("  ←→/hl "));
+        push(app, Button::Continue);
+        assert!(keys(app).starts_with(" ↑↓/jk Home/End "));
+
+        let mut app = listed(lang, SMALL, &["A", "B"], DeviceKind::Classic);
+        open(&mut app, 0);
+        assert!(keys(&app).contains("  ←→/hl "));
+        push(&mut app, Button::WriteAndRestart);
+        app.update(Event::HelperExited {
+            code: Some(126),
+            ready_seen: false,
+            done_seen: false,
+        });
+        assert_eq!(app.screen(), ScreenId::Error);
+        assert!(keys(&app).contains("  ←→/hl "));
+        press(&mut app, &[Esc]);
+        let created = result_of(0, DeviceResult::Created);
+        write(&mut app, 0, created, ServiceResult::Restarted);
+        // ボタンが［閉じる］だけ。
+        assert_eq!(app.screen(), ScreenId::Result);
+        let one = keys(&app);
+        assert!(one.contains("/jk") && !one.contains("/hl"), "{one}");
+        done(&mut app);
+        assert!(keys(&app).contains("  ←→/hl "));
     }
 }
 

@@ -36,7 +36,7 @@ pub(super) fn source(app: &App, mut w: Writer) -> Page {
     let mut page = Page::new(app, TextId::TitleSource, w.finish());
     page.scroll = Scroll::Follow(focus);
     page.keys = vec![
-        ("↑↓", TextId::KeyMove),
+        ("↑↓/jk", TextId::KeyMove),
         ("Enter", TextId::KeyEnter),
         ("Esc", TextId::KeyBack),
         ("?", TextId::KeyGuide),
@@ -73,7 +73,7 @@ pub(super) fn guide(app: &App, mut w: Writer) -> Page {
     }
     let mut page = Page::new(app, TextId::TitleGuide, w.finish());
     page.keys = vec![
-        ("↑↓ PgUp/PgDn", TextId::KeyScroll),
+        ("↑↓/jk PgUp/PgDn", TextId::KeyScroll),
         ("Esc", TextId::KeyBack),
         ("q", TextId::KeyQuit),
     ];
@@ -134,7 +134,8 @@ pub(super) fn location(app: &App, mut w: Writer) -> Page {
     page.cursor = cursor;
     page.scroll = Scroll::Follow(focus);
     page.keys = vec![
-        ("↑↓", TextId::KeyMove),
+        // 入力中は、文字のキーがそのまま入る。
+        (if is_focused { "↑↓" } else { "↑↓/jk" }, TextId::KeyMove),
         ("Enter", TextId::KeyEnter),
         ("Esc", TextId::KeyBack),
         ("?", TextId::KeyGuide),

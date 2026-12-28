@@ -73,11 +73,11 @@ texts! {
     KeyOpen: "開く", "Open";
     KeySource: "読み込み元", "Source";
     KeyDetail: "詳細", "Details";
-    KeyScroll: "スクロール", "Scroll";
+    KeyScroll: "本文", "Text";
     KeyEnter: "決定", "OK";
     KeyButtons: "ボタン", "Buttons";
     KeyBack: "閉じる", "Close";
-    KeyGuide: "取得手順", "How-to";
+    KeyGuide: "手順", "How-to";
     KeyQuit: "終了", "Quit";
     MoreBelow: "↓ 続きがあります", "↓ More below";
     MoreAbove: "↑ 前があります", "↑ More above";
@@ -178,6 +178,7 @@ texts! {
     RowDone: "完了", "Done";
     RowUnwritable: "書込不可", "Unwritable";
     RowExperimental: "実験的", "Experimental";
+    ArrowToInput: "入力欄へは ↓ で移ります。入力欄では、文字のキーがそのまま入力されます。", "Press ↓ to go to the input field. Letter keys are typed there.";
     QuitPending: "まだ終わっていない操作があります（最初の接続、または bluetooth サービスの再起動）。自分で済ませたなら、もう一度 q を押すと終了します。", "Something is not finished (a first connection or a restart of the bluetooth service). If you have done it yourself, press q again to quit.";
     SideClassic: "Classic 側", "Classic side";
     SideLe: "BLE 側", "BLE side";
