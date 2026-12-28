@@ -1,84 +1,86 @@
 # dualbooth
 
-Windows と Linux のデュアルブート環境で、同じ Bluetooth デバイスをペアリングし直さずに両方の OS で使えるようにする TUI アプリケーションです。Windows に保存された接続用の鍵を読み取り、一覧で選んだデバイスを 1 台ずつ Linux（BlueZ）の設定に書き込みます。
+English | [日本語](README.ja.md)
 
-- Classic と BLE に対応しています。BLE は実験的な対応です。
-- Windows 側には何も書き込みません。
-- 書き込んだデバイスへの最初の接続も、続けてアプリが行います。デバイスの電源を入れて、画面の案内に従ってください。
-- 既にあるペアリングを置き換えるときは、元の設定をバックアップし、元に戻すコマンドを表示します。
+A TUI application that lets a Windows/Linux dual-boot machine use the same Bluetooth devices in both systems without pairing them again. It reads the pairing keys stored by Windows and writes them to the Linux (BlueZ) settings, one device at a time, as you choose them from a list.
 
-## 必要なもの
+- Classic and BLE devices are supported. BLE support is experimental.
+- Nothing is written to Windows.
+- After writing, the app also makes the first connection to the device. Turn the device on and follow the instructions on the screen.
+- When an existing pairing is replaced, the old settings are backed up and the command to undo the change is shown.
 
-- BlueZ を使っている Linux（BlueZ 5.87 の形式に合わせています）
-- `pkexec`、`run0`、`sudo`、`doas` のどれか
-- 自動で再起動し、つなぎ直すには systemd（`systemctl` と `busctl`）。ない環境では、書き込みの後に手動で bluetooth サービスを再起動します。`busctl` もなければ、最初の接続はデスクトップの Bluetooth 設定から行います。
+## Requirements
 
-## ビルドと起動
+- Linux with BlueZ (the files follow the format of BlueZ 5.87)
+- One of `pkexec`, `run0`, `sudo` or `doas`
+- systemd (`systemctl` and `busctl`) for restarting the service and reconnecting automatically. Without it, restart the bluetooth service yourself after writing. If `busctl` is not available either, make the first connection from the Bluetooth settings of your desktop.
+
+## Build and run
 
 ```sh
 cargo build --workspace
 target/debug/dualbooth-tui
 ```
 
-起動すると、接続情報の入手方法（C ドライブ、SYSTEM ハイブのファイル、.reg ファイル）を選ぶモーダルが開きます。方法ごとの手順は `?` キーで読めます。読み込みが終わると、メイン画面の左にデバイスの一覧、右にフォーカスのあるデバイスの詳細が出ます。
+The app starts with a dialog for choosing where to read the pairing keys from: the C drive, a SYSTEM hive file or a .reg file. Press `?` for the steps of each method. Once the keys are read, the main screen shows the list of devices on the left and the details of the focused device on the right.
 
-| キー | 動作 |
+| Key | Action |
 | --- | --- |
-| ↑ ↓、`j` / `k` | デバイスや候補を選ぶ。文章のモーダルではスクロールする |
-| ← →、`h` / `l` | ボタンを選ぶ |
-| Home / End、`g` / `G` | 先頭、末尾へ移る |
-| PgUp / PgDn、Ctrl+u / Ctrl+d | 詳細や文章を半画面ずつスクロールする |
-| Enter | 選んだデバイスの確認を開く。このアプリで処理したデバイスでは、結果を開く。モーダルでは、選んだものを決定する |
-| `o` | 読み込み元を選び直す |
-| `?` | 接続情報の取得手順を開く |
-| Esc | モーダルを 1 段閉じる |
-| `q` | 終了する |
+| ↑ ↓, `j` / `k` | Choose a device or an option. Scroll in dialogs that show text |
+| ← →, `h` / `l` | Choose a button |
+| Home / End, `g` / `G` | Go to the top or bottom |
+| PgUp / PgDn, Ctrl+u / Ctrl+d | Scroll the details or text by half a page |
+| Enter | Open the confirmation for the focused device, or its result if this app has already processed it. In a dialog, accept the current choice |
+| `o` | Choose another source |
+| `?` | Show how to get the pairing keys |
+| Esc | Close the front dialog |
+| `q` | Quit |
 
-主なキーは、いつも画面の下に表示されます。パスの入力欄では、文字のキーはそのまま入力されます。候補から入力欄へは ↓、入力欄から候補へは ↑ で移ります。終了は Ctrl+C です。
+The main keys are always shown at the bottom of the screen. In the path input field, letter keys type text. Press ↓ to move from the options to the input field, and ↑ to move back. To quit from there, press Ctrl+C.
 
-デバイスは 1 台ずつ処理します。確認で［書き込んで再起動］を選ぶと、書き込み、bluetooth サービスの再起動、最初の接続までが、1 つのモーダルの中で続けて進みます。管理者の認証は毎回必要で、再起動のたびに、すべての Bluetooth デバイスが一度切断されます。［書き込みだけ行う］を選んだデバイスには、次に再起動した後で接続します。
+Devices are processed one at a time. If you choose [Write and restart] in the confirmation, the app writes the settings, restarts the bluetooth service and makes the first connection, all in one dialog. Administrator authentication is required every time, and each restart temporarily disconnects all Bluetooth devices. A device written with [Write only] is connected after the next restart.
 
-最初の接続を試している間は、モーダルを閉じても続きます。経過は一覧に出るので、Enter で戻れます。その間に別のデバイスを書き込むと、試している接続は中止します。中止したデバイスは、結果の［もう一度接続する］から、書き込み直さずに接続できます。
+The app keeps trying to make the first connection even if you close the dialog. The list shows the progress, and Enter takes you back to the dialog. Writing another device in the meantime stops the attempt. You can connect the stopped device later with [Connect again] in its result, without writing it again.
 
-結果と、元の設定に戻すコマンドは、別の場所を読み込んでも、アプリを終了するまで残ります。
+Results and the commands to restore the old settings stay available until you quit the app, even if you read from another location.
 
-書き込むのは、今 Windows で使えているデバイスだけにしてください。後から Linux でペアリングし直したデバイスを置き換えると、使えなくなるおそれがあります。
+Write only devices that work in Windows now. If you replace a device that you later paired again in Linux, it may stop working.
 
-Windows では、スマートフォンが「接続済み」と表示されないことがあります。表示だけでは、ペアリングが無効になったとは限りません。Windows からスマートフォンへファイルを送るなどして、実際に使えるかを確かめてください。使えれば、ペアリングし直す必要はありません。
+Windows does not always show a smartphone as "Connected". That alone does not mean that the pairing is no longer valid. Check whether it actually works, for example by sending a file from Windows to the phone. If it does, you do not need to pair it again.
 
-アプリ本体は一般ユーザーの権限で動きます。最初の接続にも、管理者の権限は使いません。`/var/lib/bluetooth` への書き込みとサービスの再起動だけを、補助コマンド `dualbooth-helper` が管理者の権限で行います。補助コマンドは `/usr/libexec/dualbooth/dualbooth-helper` にあればそれを使い、なければ `dualbooth-tui` と同じディレクトリのものを使います。
+The app itself runs as a regular user, and the first connection does not need administrator rights either. Only writing to `/var/lib/bluetooth` and restarting the service are done with administrator rights, by the helper program `dualbooth-helper`. The app uses `/usr/libexec/dualbooth/dualbooth-helper` if it exists, and otherwise the one in the same directory as `dualbooth-tui`.
 
-バックアップは `/var/lib/dualbooth/backups/<日時>/` に作ります。鍵を含むので、不要になったら消してください。
+Backups are saved in `/var/lib/dualbooth/backups/<date and time>/`. They contain keys, so delete them when you no longer need them.
 
-## 構成
+## Structure
 
-| クレート | 役割 |
+| Crate | Role |
 | --- | --- |
-| `dualbooth-core` | レジストリの読み取り、変換、BlueZ への問い合わせ。端末には触れない |
-| `dualbooth-tui` | 画面 |
-| `dualbooth-helper` | 管理者の権限で動く補助コマンド |
-| `dualbooth-testkit` | 架空の鍵でテストデータを作る |
+| `dualbooth-core` | Reads the registry, converts the keys and queries BlueZ. Does not touch the terminal |
+| `dualbooth-tui` | User interface |
+| `dualbooth-helper` | Helper program that runs with administrator rights |
+| `dualbooth-testkit` | Creates test data with made-up keys |
 
-## 実機に触れずに試す
+## Try it without touching your system
 
-`DUALBOOTH_SANDBOX` にディレクトリを指定すると、書き込み先と外部コマンドがすべてその中のものに替わります。権限の昇格も、BlueZ への問い合わせもしません。画面の右上に `[SANDBOX]` と表示されます。
+If you set `DUALBOOTH_SANDBOX` to a directory, all writes and external commands are redirected to that directory. The app does not elevate privileges or query BlueZ. `[SANDBOX]` is shown at the top right of the screen.
 
 ```sh
 cargo build --workspace
-cargo run -p dualbooth-testkit -- /tmp/dualbooth-sandbox   # 架空のデータを作る
+cargo run -p dualbooth-testkit -- /tmp/dualbooth-sandbox   # Create made-up data
 DUALBOOTH_SANDBOX=/tmp/dualbooth-sandbox target/debug/dualbooth-tui
 ```
 
-読み込みの対象には、`/tmp/dualbooth-sandbox/input/` の中のファイルを指定します。C ドライブの候補は `<dir>/mountinfo` から作るので、実機のドライブは出ません。このファイルの行を足したり消したりすると、マウントの変化を試せます。
+As the source, choose a file in `/tmp/dualbooth-sandbox/input/`. The C drive options come from `<dir>/mountinfo`, so your real drives are not listed. Add or remove lines in this file to try out changes in mounted drives.
 
-`<dir>` の中の `systemctl`、`systemd-run`、`busctl`、`elevate` は、置き換えられるシェルスクリプトです。たとえば `systemctl` が 0 以外で終わるようにすると、再起動の失敗を試せます。
+`systemctl`, `systemd-run`, `busctl` and `elevate` in `<dir>` are shell scripts that you can replace. For example, make `systemctl` exit with a non-zero status to try out a failed restart.
 
-## テスト
+## Tests
 
 ```sh
 cargo test --workspace
 ```
 
-一般ユーザーで実行してください。root では、補助コマンドが sandbox での実行を拒否するため失敗します。
+Run the tests as a regular user. They fail as root, because the helper program refuses to run in a sandbox as root.
 
-端末を閉じたときのテストは、util-linux の `script` と `setsid` で擬似端末を作ります。
+The tests for closing the terminal use `script` and `setsid` from util-linux to create a pseudo-terminal.
